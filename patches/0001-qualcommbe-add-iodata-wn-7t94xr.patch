@@ -1,0 +1,3369 @@
+From: rider-vance <rider-vance@users.noreply.github.com>
+Subject: [PATCH] qualcommbe: add I-O DATA WN-7T94XR
+
+Base: perceival/openwrt-flint3 cd14979, kernel 6.18.55.
+
+Devices:
+ - iodata_wn-7t94xr       RAM-boot initramfs, every NAND partition read-only
+ - iodata_wn-7t94xr-nand  NAND (UBI on the vendor rootfs A side, booted by the
+                          stock U-Boot bootipq); only "rootfs" is writable
+
+Hardware support:
+ - Wired: PPE port1 -> QCA8386 (DSA, lan1-3), PPE port2 -> Aquantia AQR113C
+   (WAN, firmware reloaded by Linux from 0:ETHPHYFW via nvmem)
+ - Wi-Fi: IPQ5332 2.4 GHz (AHB) + QCN9224 5/6 GHz (PCIe1), one wiphy with
+   three radios, MLO over WSI
+ - MACs as the vendor firmware: LAN = ART 0x6, 2.4G/5G/6G = LAN+1/+2/+3,
+   WAN = ART 0x0 (= LAN+4, label)
+ - Default Wi-Fi country JP
+
+Kernel patches:
+ 9001 PPE: disable EEE in the attached PHY (PPE MAC has no LPI)
+ 9010-9012 QCA8386 DSA driver and qca808x switch-mode bring-up
+           (from OpenWrt PR #25902, Linksys SPNMX57)
+ 9013 nsscc-qca8k: CLK_IGNORE_UNUSED on all clocks (DSA probes late)
+ files/qca8386.c: CPU-port clock retiming deferred until the conduit is up
+ hostapd 999c: do not log an already existing interface (-ENFILE) as error
+
+NOT included (vendor files, must not be redistributed):
+ package/firmware/ipq-wifi/src/board-iodata_wn-7t94xr.{ipq5332,qcn9274}
+ Build them from the official I-O DATA firmware with scripts/build-bdf.py
+ (downloads the firmware, extracts the vendor BDFs, writes both board files):
+   python3 scripts/build-bdf.py --out package/firmware/ipq-wifi/src
+ See README.md ("Building") and scripts/build-bdf.py for details.
+---
+diff --git a/package/firmware/ipq-wifi/Makefile b/package/firmware/ipq-wifi/Makefile
+index 8834214..101ff38 100644
+--- a/package/firmware/ipq-wifi/Makefile
++++ b/package/firmware/ipq-wifi/Makefile
+@@ -49,6 +49,7 @@ ALLWIFIBOARDS:= \
+ 	glinet_gl-be9300 \
+ 	huawei_ap4050dn \
+ 	ignitenet_ss-w2-ac2600 \
++	iodata_wn-7t94xr \
+ 	iodata_wn-dax3000gr \
+ 	jdcloud_re-cs-02 \
+ 	jdcloud_re-ss-01 \
+@@ -251,6 +252,7 @@ $(eval $(call generate-ipq-wifi-package,glinet_gl-be6500,GL.iNet GL-BE6500))
+ $(eval $(call generate-ipq-wifi-package,glinet_gl-be9300,GL.iNet GL-BE9300))
+ $(eval $(call generate-ipq-wifi-package,huawei_ap4050dn,Huawei AP4050DN))
+ $(eval $(call generate-ipq-wifi-package,ignitenet_ss-w2-ac2600,Ignitenet SS-W2-AC2600))
++$(eval $(call generate-ipq-wifi-package,iodata_wn-7t94xr,I-O DATA WN-7T94XR))
+ $(eval $(call generate-ipq-wifi-package,iodata_wn-dax3000gr,I-O DATA WN-DAX3000GR))
+ $(eval $(call generate-ipq-wifi-package,jdcloud_re-cs-02,JDCloud RE-CS-02))
+ $(eval $(call generate-ipq-wifi-package,jdcloud_re-ss-01,JDCloud RE-SS-01))
+diff --git a/package/network/services/hostapd/patches/999c-nl80211-quiet-existing-interface.patch b/package/network/services/hostapd/patches/999c-nl80211-quiet-existing-interface.patch
+new file mode 100644
+index 0000000..e880201
+--- /dev/null
++++ b/package/network/services/hostapd/patches/999c-nl80211-quiet-existing-interface.patch
+@@ -0,0 +1,21 @@
++From: claude
++Subject: [PATCH] nl80211: do not log an existing interface as an error
++
++nl80211_create_iface() falls back to the existing interface (or
++re-creates it) when the kernel reports -ENFILE for a name that is
++already in use, so logging it at MSG_ERROR is misleading.
++---
++--- a/src/drivers/driver_nl80211.c	2026-12-17 01:53:22.224175566 +0000
+++++ b/src/drivers/driver_nl80211.c	2026-12-17 01:53:22.253673005 +0000
++@@ -6649,7 +6649,10 @@
++ 	if (ret) {
++ 	fail:
++ 		nlmsg_free(msg);
++-		wpa_printf(MSG_ERROR, "Failed to create interface %s: %d (%s)",
+++		/* -ENFILE: the name is already taken; the caller reuses or
+++		 * re-creates the existing interface, so this is not an error. */
+++		wpa_printf(ret == -ENFILE ? MSG_DEBUG : MSG_ERROR,
+++			   "Failed to create interface %s: %d (%s)",
++ 			   ifname, ret, strerror(-ret));
++ 		return ret;
++ 	}
+diff --git a/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr-nand.dts b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr-nand.dts
+new file mode 100644
+index 0000000..3ba0ee8
+--- /dev/null
++++ b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr-nand.dts
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * I-O DATA WN-7T94XR — NAND 起動用（OpenWrt を rootfs = A 面の UBI に入れ、純正 U-Boot の bootipq で起動する）
++ *
++ * RAM 起動用 ipq5332-wn-7t94xr.dts との違いはここだけ:
++ *  - rootfs（0x1640000, A 面）だけ書き込み可能にし、名前を "rootfs" にする。
++ *    bootipq が bootargs に付ける ubi.mtd=rootfs がこの名前を指す。
++ *  - bootipq が付ける root=mtd:ubi_rootfs（純正用）を、OpenWrt の UBI 構成
++ *    （vol0 = kernel, vol1 = rootfs(squashfs), vol2 = rootfs_data）に合わせて上書きする。
++ * ブート系（SBL〜LICENSE）・rootfs_1（純正 B 面）・fact_config・idmkey は read-only のまま。
++ */
++
++#include "ipq5332-wn-7t94xr.dts"
++
++/ {
++	chosen {
++		bootargs-append = " root=/dev/ubiblock0_1";
++	};
++};
++
++&vendor_rootfs {
++	label = "rootfs";
++	/delete-property/ read-only;
++};
+diff --git a/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts
+new file mode 100644
+index 0000000..d6272d6
+--- /dev/null
++++ b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts
+@@ -0,0 +1,810 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR BSD-3-Clause)
++/*
++ * I-O DATA WN-7T94XR (IPQ5332 / AP-MI01.6 系)  開発用ドラフト v0
++ *
++ * 安全方針（wn7t94xr/CLAUDE.md 絶対ルール 2）:
++ *  - SPI-NAND の全 24 パーティションを fixed-partitions で明示し、すべて read-only。
++ *    smem-part パーサは使わない（未記載パーティションが書き込み可能で生えるため）。
++ *  - "ubi" という名前のパーティションを作らない（OpenWrt の UBI 自動 attach 対象外）。
++ *    純正 rootfs は vendor_rootfs / vendor_rootfs_1 に改名。
++ *  - Aquantia PHY は Linux がリセットし、FW を 0:ETHPHYFW から読んで入れ直す（読むだけ）。
++ *
++ * 出典: 純正 DTB config@mi01.6（notes/vendor-mi01.6.dts）、NAND 表（notes/partitions.md）、
++ *       土台: ipq5332-u7-pro-xgs.dts / ipq5332-gl-be9300.dts / ipq5332-gl-be6500.dts
++ */
++
++/dts-v1/;
++
++#include <arm64/qcom/ipq5332.dtsi>
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
++#include <dt-bindings/clock/qcom,ipq5332-nsscc.h>
++#include <dt-bindings/clock/qcom,qca8k-nsscc.h>
++#include <dt-bindings/reset/qcom,qca8k-nsscc.h>
++#include <dt-bindings/net/qcom,qca808x.h>
++
++/ {
++	#address-cells = <0x2>;
++	#size-cells = <0x2>;
++	model = "I-O DATA WN-7T94XR";
++	compatible = "iodata,wn-7t94xr", "qcom,ipq5332";
++
++	/* QCA8386 内部クロック（PR #25902 の SPNMX57 と同じ。uniphy0 は使わないので 0 Hz） */
++	qca8084_xo: clock-qca8084-xo {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <50000000>;
++	};
++
++	qca8k_uniphy0_rx: clock-qca8k-uniphy0-rx {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <0>;
++	};
++
++	qca8k_uniphy0_tx: clock-qca8k-uniphy0-tx {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <0>;
++	};
++
++	qca8k_uniphy1_rx: clock-qca8k-uniphy1-rx {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <312500000>;
++	};
++
++	qca8k_uniphy1_tx: clock-qca8k-uniphy1-tx {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <312500000>;
++	};
++
++	qca8k_uniphy1_rx312p5m: clock-qca8k-uniphy1-rx312p5m {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <312500000>;
++	};
++
++	qca8k_uniphy1_tx312p5m: clock-qca8k-uniphy1-tx312p5m {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <312500000>;
++	};
++
++	aliases {
++		serial0 = &blsp1_uart0;
++		led-boot = &led_status_1;
++		led-failsafe = &led_status_2;
++		led-running = &led_status_1;
++		led-upgrade = &led_status_2;
++	};
++
++	chosen {
++		/* U-Boot が bootargs 環境変数で上書きする。RAM 起動時は setenv で
++		 * ubi.mtd= / root= を含まないことを確認してから bootm する。 */
++		bootargs = "console=ttyMSM0,115200n8 panic=10";
++		stdout-path = "serial0:115200n8";
++	};
++
++	/*
++	 * 純正 DTB（mi01.6）の reserved-memory を写す。bootloader / sbl / tz / smem は
++	 * ipq5332.dtsi 側にある。q6_region（wcnss 相当）は下で &q6_region を上書き。
++	 */
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		tzapp: tzapp@49b00000 {
++			reg = <0x0 0x49b00000 0x0 0x00600000>;
++			no-map;
++		};
++
++		/* UserPD の host DDR / BDF 窓（Flint 3 と同じ。q6_region の後半と意図的に重なる。
++		 * of_reserved_mem の "OVERLAP DETECTED" は想定どおり） */
++		q6_host_ddr: host-ddr@4b500000 {
++			reg = <0x0 0x4b500000 0x0 0x01700000>;
++			no-map;
++		};
++
++		m3_dump: m3-dump@4cc00000 {
++			reg = <0x0 0x4cc00000 0x0 0x100000>;
++			no-map;
++		};
++
++		q6_etr: q6-etr-dump@4cd00000 {
++			reg = <0x0 0x4cd00000 0x0 0x100000>;
++			no-map;
++		};
++
++		q6_caldb: q6-caldb@4ce00000 {
++			reg = <0x0 0x4ce00000 0x0 0x500000>;
++			no-map;
++		};
++
++		/* 純正は 0x1100000。BE9300 は 0x1200000。純正値に合わせる */
++		mlo_mem: mlo-global-mem@4db00000 {
++			reg = <0x0 0x4db00000 0x0 0x01100000>;
++			no-map;
++		};
++
++		qcn9224_pcie0: qcn9224-pcie0@4ec00000 {
++			reg = <0x0 0x4ec00000 0x0 0x03200000>;
++			no-map;
++		};
++
++		qcn9224_pcie1: qcn9224-pcie1@51e00000 {
++			reg = <0x0 0x51e00000 0x0 0x03200000>;
++			no-map;
++		};
++	};
++
++	soc@0 {
++		leds {
++			compatible = "gpio-leds";
++
++			/* 色は未確認。純正ラベルの機能名で仮置き */
++			led_status_1: led-status-1 {
++				label = "status_1";
++				gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
++				default-state = "on";
++			};
++
++			led_status_2: led-status-2 {
++				label = "status_2";
++				gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
++				default-state = "off";
++			};
++
++			led-internet {
++				label = "internet";
++				gpios = <&tlmm 43 GPIO_ACTIVE_HIGH>;
++				default-state = "off";
++			};
++
++			led-router {
++				label = "router";
++				gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>;
++				default-state = "off";
++			};
++
++			led-2g {
++				label = "wlan2g";
++				gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
++				default-state = "off";
++			};
++
++			led-5g {
++				label = "wlan5g";
++				gpios = <&tlmm 30 GPIO_ACTIVE_HIGH>;
++				default-state = "off";
++			};
++
++			led-6g {
++				label = "wlan6g";
++				gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
++				default-state = "off";
++			};
++		};
++
++		keys {
++			compatible = "gpio-keys-polled";
++			poll-interval = <60>;
++
++			reset {
++				label = "reset";
++				linux,code = <KEY_RESTART>;
++				gpios = <&tlmm 45 GPIO_ACTIVE_LOW>;
++				debounce-interval = <60>;
++			};
++
++			wps {
++				label = "wps";
++				linux,code = <KEY_WPS_BUTTON>;
++				gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
++				debounce-interval = <60>;
++			};
++
++			/* 背面のモードスイッチ（3 位置）。純正の linux,code 0x100-0x102 = BTN_0-2 */
++			router-mode {
++				label = "router_mode";
++				linux,code = <BTN_0>;
++				linux,input-type = <EV_SW>;
++				gpios = <&tlmm 39 GPIO_ACTIVE_LOW>;
++				debounce-interval = <60>;
++			};
++
++			ap-mode {
++				label = "ap_mode";
++				linux,code = <BTN_1>;
++				linux,input-type = <EV_SW>;
++				gpios = <&tlmm 31 GPIO_ACTIVE_LOW>;
++				debounce-interval = <60>;
++			};
++
++			wb-mode {
++				label = "wb_mode";
++				linux,code = <BTN_2>;
++				linux,input-type = <EV_SW>;
++				gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
++				debounce-interval = <60>;
++			};
++		};
++	};
++};
++
++&blsp1_uart0 {
++	pinctrl-0 = <&serial_0_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++&sleep_clk {
++	clock-frequency = <32000>;
++};
++
++/* BE9300 / BE6500 と同じ参照設計（mi01 系）。xo 48MHz を 2 分周して 24MHz */
++&ref_48mhz_clk {
++	clock-div = <1>;
++	clock-mult = <1>;
++};
++
++&xo_board {
++	clock-div = <2>;
++	clock-mult = <1>;
++};
++
++&xo_clk {
++	clock-frequency = <48000000>;
++};
++
++/* 純正 wcnss@4a900000 + 0x2300000 */
++&q6_region {
++	reg = <0x0 0x4a900000 0x0 0x02300000>;
++};
++
++&tlmm {
++	/* 純正 DTB: pcie@18000000 の perst-gpio = 47（QCN9224 はここ） */
++	pcie1_default: pcie1-default-state {
++		clkreq-n-pins {
++			pins = "gpio46";
++			function = "pcie1_clk";
++			drive-strength = <8>;
++			bias-pull-up;
++		};
++
++		perst-n-pins {
++			pins = "gpio47";
++			function = "gpio";
++			drive-strength = <8>;
++			bias-pull-up;
++			output-low;
++		};
++
++		wake-n-pins {
++			pins = "gpio48";
++			function = "pcie1_wake";
++			drive-strength = <8>;
++			bias-pull-up;
++		};
++	};
++
++	qspi_nand_pins: qspi-nand-state {
++		clock-pins {
++			pins = "gpio13";
++			function = "qspi_clk";
++			drive-strength = <8>;
++			bias-disable;
++		};
++
++		cs-pins {
++			pins = "gpio12";
++			function = "qspi_cs";
++			drive-strength = <8>;
++			bias-disable;
++		};
++
++		data-pins {
++			pins = "gpio8", "gpio9", "gpio10", "gpio11";
++			function = "qspi_data";
++			drive-strength = <8>;
++			bias-disable;
++		};
++	};
++
++	/* mdio1_pins（gpio27/28）は ipq5332.dtsi 側で定義済み */
++};
++
++&qpic_bam {
++	status = "okay";
++};
++
++&qpic_nand {
++	pinctrl-0 = <&qspi_nand_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++
++	flash@0 {
++		compatible = "spi-nand";
++		reg = <0>;
++		#address-cells = <1>;
++		#size-cells = <1>;
++		nand-ecc-engine = <&qpic_nand>;
++		nand-ecc-strength = <8>;
++		nand-ecc-step-size = <512>;
++
++		/* GD5F1GM7REYIG 128 MiB。全パーティション read-only（開発中は絶対に外さない） */
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 { label = "0:SBL1"; reg = <0x0000000 0x180000>; read-only; };
++			partition@180000 { label = "0:SBL1_1"; reg = <0x0180000 0x180000>; read-only; };
++			partition@300000 { label = "0:MIBIB"; reg = <0x0300000 0x100000>; read-only; };
++			partition@400000 { label = "0:BOOTCONFIG"; reg = <0x0400000 0x80000>; read-only; };
++			partition@480000 { label = "0:BOOTCONFIG1"; reg = <0x0480000 0x80000>; read-only; };
++			partition@500000 { label = "0:QSEE"; reg = <0x0500000 0x380000>; read-only; };
++			partition@880000 { label = "0:QSEE_1"; reg = <0x0880000 0x380000>; read-only; };
++			partition@c00000 { label = "0:DEVCFG"; reg = <0x0c00000 0x80000>; read-only; };
++			partition@c80000 { label = "0:DEVCFG_1"; reg = <0x0c80000 0x80000>; read-only; };
++			partition@d00000 { label = "0:TME"; reg = <0x0d00000 0x80000>; read-only; };
++			partition@d80000 { label = "0:TME_1"; reg = <0x0d80000 0x80000>; read-only; };
++			partition@e00000 { label = "0:CDT"; reg = <0x0e00000 0x80000>; read-only; };
++			partition@e80000 { label = "0:CDT_1"; reg = <0x0e80000 0x80000>; read-only; };
++			partition@f00000 { label = "0:APPSBLENV"; reg = <0x0f00000 0x80000>; read-only; };
++			partition@f80000 { label = "0:APPSBL"; reg = <0x0f80000 0x180000>; read-only; };
++			partition@1100000 { label = "0:APPSBL_1"; reg = <0x1100000 0x180000>; read-only; };
++			partition@1280000 {
++				label = "0:ETHPHYFW";
++				reg = <0x1280000 0x100000>;
++				read-only;
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					/* 先頭 0x28 バイトは QSDK 独自ヘッダ。その後ろが mainline aquantia
++					 * ドライバ形式の FW（v5.6.9 Marvell Standard USX-All, 末尾 CRC 一致） */
++					aqr_fw: firmware@28 {
++						reg = <0x28 0x60002>;
++					};
++				};
++			};
++			partition@1380000 { label = "0:TRAINING"; reg = <0x1380000 0x80000>; read-only; };
++
++			partition@1400000 {
++				label = "0:ART";
++				reg = <0x1400000 0x200000>;
++				read-only;
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					/* 純正 /lib/upgrade/factstart_mac.sh と純正起動ログより:
++					 * LAN = 0x6（…:a1）、2.4G = LAN+1、5G = LAN+2、6G = LAN+3、
++					 * WAN = LAN+4 = 0x0（…:a5, 本体ラベルの MAC） */
++					macaddr_art_0: macaddr@0 {
++						compatible = "mac-base";
++						reg = <0x0 0x6>;
++						#nvmem-cell-cells = <1>;
++					};
++
++					macaddr_art_6: macaddr@6 {
++						compatible = "mac-base";
++						reg = <0x6 0x6>;
++						#nvmem-cell-cells = <1>;
++					};
++				};
++			};
++
++			partition@1600000 { label = "0:LICENSE"; reg = <0x1600000 0x40000>; read-only; };
++			vendor_rootfs: partition@1640000 { label = "vendor_rootfs"; reg = <0x1640000 0x3420000>; read-only; };
++			partition@4a60000 { label = "vendor_rootfs_1"; reg = <0x4a60000 0x33c0000>; read-only; };
++			partition@7e20000 { label = "fact_config"; reg = <0x7e20000 0x40000>; read-only; };
++			partition@7e60000 { label = "idmkey"; reg = <0x7e60000 0x20000>; read-only; };
++		};
++	};
++};
++
++/*
++ * 有線（純正 DTB より）:
++ *   PPE port1 / uniphy0 ─ SGMII+ 2.5G（mac_mode 0xc）─ QCA8386（LAN 3 ポート）
++ *   PPE port2 / uniphy1 ─ USXGMII（mac_mode 0xd）─ Aquantia（AQR113C とみられる, c45 addr 0）
++ *
++ * QCA8386 は PR #25902（openwrt, Linksys SPNMX57）の qca8386 DSA ドライバで管理する
++ * （patches-6.18/9010-9012 + files/drivers/net/dsa/qca/qca8386.c）。
++ * PPE port1 = DSA 親ポート "eth0"、スイッチ port1-3 = lan1-lan3（筐体表示 LAN1-3）。
++ * DSA 化する前の構成は dts/ipq5332-wn-7t94xr-nodsa.dts。
++ */
++&qcom_ppe {
++	status = "okay";
++
++	ethernet-ports {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		xgmac1: port@1 {
++			reg = <1>;
++			phy-mode = "2500base-x";
++			label = "eth0";	/* QCA8386 の CPU ポートにつながる DSA 親ポート */
++			pcs-handle = <&pcs0_ch0>;
++			nvmem-cells = <&macaddr_art_6 0>;
++			nvmem-cell-names = "mac-address";
++			clocks = <&nsscc NSS_CC_PORT1_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT1_RX_CLK>,
++				 <&nsscc NSS_CC_PORT1_TX_CLK>;
++			clock-names = "mac",
++				      "rx",
++				      "tx";
++			resets = <&nsscc NSS_CC_PORT1_MAC_CLK_ARES>,
++				 <&nsscc NSS_CC_PORT1_RX_CLK_ARES>,
++				 <&nsscc NSS_CC_PORT1_TX_CLK_ARES>;
++			reset-names = "mac",
++				      "rx",
++				      "tx";
++
++			fixed-link {
++				speed = <2500>;
++				full-duplex;
++			};
++		};
++
++		xgmac2: port@2 {
++			reg = <2>;
++			phy-mode = "usxgmii";
++			managed = "in-band-status";
++			label = "wan";
++			pcs-handle = <&pcs1_ch0>;
++			phy-handle = <&aqr_phy>;
++			nvmem-cells = <&macaddr_art_0 0>;
++			nvmem-cell-names = "mac-address";
++			clocks = <&nsscc NSS_CC_PORT2_MAC_CLK>,
++				 <&nsscc NSS_CC_PORT2_RX_CLK>,
++				 <&nsscc NSS_CC_PORT2_TX_CLK>;
++			clock-names = "mac",
++				      "rx",
++				      "tx";
++			resets = <&nsscc NSS_CC_PORT2_MAC_CLK_ARES>,
++				 <&nsscc NSS_CC_PORT2_RX_CLK_ARES>,
++				 <&nsscc NSS_CC_PORT2_TX_CLK_ARES>;
++			reset-names = "mac",
++				      "rx",
++				      "tx";
++		};
++	};
++};
++
++&pcs0 {
++	status = "okay";
++};
++
++&pcs1 {
++	status = "okay";
++};
++
++&mdio {
++	status = "okay";
++	pinctrl-0 = <&mdio1_pins>;
++	pinctrl-names = "default";
++
++	/*
++	 * Aquantia AQR113C（10G, WAN）。純正 MDIO の phy-reset-gpio は GPIO 51 と 33。
++	 * 33 がこの PHY のリセット（2026-12-16 確認: 33 でリセットすると FW が消え、
++	 * Linux が入れ直す）。FW は 0:ETHPHYFW の 0x28 から（nvmem セル aqr_fw）。
++	 * Linux が入れ直した FW は EEE を広告するので、PPE 側パッチ
++	 * （9001-net-ppe-disable-eee-in-attached-phy）で EEE を止める。止めないと WAN の
++	 * ユニキャスト受信が落ちる。
++	 */
++	aqr_phy: ethernet-phy@0 {
++		compatible = "ethernet-phy-ieee802.3-c45";
++		reg = <0>;
++		/*
++		 * WAN PHY のリセット。51 を指定した試験では Aquantia の FW は消えなかった
++		 * （= 51 はこの PHY ではない。QCA8386 側と推定、Flint 3 とは逆）。
++		 * なお LAN 受信 0 は 33 の起動でも 1 回出ており、51 が原因とは言い切れない。
++		 * Linux が登録時にリセットするので U-Boot が入れた FW は消え、下の nvmem から入れ直す。
++		 */
++		reset-gpios = <&tlmm 33 GPIO_ACTIVE_LOW>;
++		reset-assert-us = <20000>;
++		reset-deassert-us = <100000>;
++		/* PHY に FW が無いとき（FW_ID が 0 のまま）だけドライバが読み込む */
++		nvmem-cells = <&aqr_fw>;
++		nvmem-cell-names = "firmware";
++	};
++
++	/*
++	 * QCA8386 スイッチ（PR #25902 の SPNMX57 の記述を移植）。
++	 * NSSCC の reset-gpios = GPIO 51（純正 MDIO の phy-reset-gpio の残り。Aquantia 用は 33）。
++	 */
++	qca8k_nsscc: clock-controller@18 {
++		compatible = "qcom,qca8084-nsscc";
++		reg = <0x18>;
++		reset-gpios = <&tlmm 51 GPIO_ACTIVE_LOW>;
++		#clock-cells = <1>;
++		#reset-cells = <1>;
++		#power-domain-cells = <1>;
++
++		clocks = <&qca8084_xo>,
++			 <&qca8k_uniphy0_rx>,
++			 <&qca8k_uniphy0_tx>,
++			 <&qca8k_uniphy1_rx>,
++			 <&qca8k_uniphy1_tx>,
++			 <&qca8k_uniphy1_rx312p5m>,
++			 <&qca8k_uniphy1_tx312p5m>;
++	};
++
++	ethernet-phy-package@1 {
++		compatible = "qcom,qca8084-package";
++		reg = <1>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		clocks = <&qca8k_nsscc NSS_CC_APB_BRIDGE_CLK>,
++			 <&qca8k_nsscc NSS_CC_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_SEC_CTRL_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_TLMM_CLK>,
++			 <&qca8k_nsscc NSS_CC_TLMM_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_CNOC_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_MDIO_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_MDIO_MASTER_AHB_CLK>,
++			 <&qca8k_nsscc NSS_CC_SWITCH_CORE_CLK>;
++		/* switch_core と mdio_master_ahb も必ず持たせる（未使用扱いで止められるとスイッチが止まる） */
++		clock-names = "apb_bridge",
++			      "ahb",
++			      "sec_ctrl_ahb",
++			      "tlmm",
++			      "tlmm_ahb",
++			      "cnoc_ahb",
++			      "mdio_ahb",
++			      "mdio_master_ahb",
++			      "switch_core";
++		resets = <&qca8k_nsscc NSS_CC_GEPHY_FULL_ARES>;
++
++		qcom,package-mode = <QCA808X_PCS1_SGMII_MAC_PCS0_SGMII_MAC>;
++		qcom,phy-addr-fixup = <1 2 3 4 5 6 7>;
++
++		ephy1: ethernet-phy@1 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <1>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY0_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY0_SYS_ARES>;
++		};
++
++		ephy2: ethernet-phy@2 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <2>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY1_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY1_SYS_ARES>;
++		};
++
++		ephy3: ethernet-phy@3 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <3>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY2_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY2_SYS_ARES>;
++		};
++
++		ephy4: ethernet-phy@4 {
++			compatible = "ethernet-phy-id004d.d180";
++			reg = <4>;
++			clocks = <&qca8k_nsscc NSS_CC_GEPHY3_SYS_CLK>;
++			resets = <&qca8k_nsscc NSS_CC_GEPHY3_SYS_ARES>;
++		};
++
++		/* PCS1 SGMII+（スイッチ port0 = CPU 側の 2.5G アップリンク） */
++		pcs-phy@6 {
++			compatible = "qcom,qca8k-pcs-phy";
++			reg = <6>;
++			clocks = <&qca8k_nsscc NSS_CC_SRDS1_SYS_CLK>,
++				 <&qca8k_uniphy1_tx312p5m>,
++				 <&qca8k_uniphy1_rx312p5m>;
++			clock-names = "pcs", "pcs_rx_root", "pcs_tx_root";
++			resets = <&qca8k_nsscc NSS_CC_SRDS1_SYS_ARES>;
++		};
++	};
++
++	switch@10 {
++		compatible = "qca,qca8386";
++		reg = <0x10>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		resets = <&qca8k_nsscc NSS_CC_SWITCH_CORE_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC0_TX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC0_RX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC1_TX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC1_RX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC2_TX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC2_RX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC3_TX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC3_RX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC4_TX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC4_RX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC5_TX_ARES>,
++			 <&qca8k_nsscc NSS_CC_MAC5_RX_ARES>;
++		reset-names = "switch_core",
++			      "mac0_tx", "mac0_rx",
++			      "mac1_tx", "mac1_rx",
++			      "mac2_tx", "mac2_rx",
++			      "mac3_tx", "mac3_rx",
++			      "mac4_tx", "mac4_rx",
++			      "mac5_tx", "mac5_rx";
++
++		clocks = <&qca8k_nsscc NSS_CC_MAC0_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC0_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC0_TX_SRDS1_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC0_RX_SRDS1_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC1_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC1_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC1_GEPHY0_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC1_GEPHY0_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC2_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC2_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC2_GEPHY1_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC2_GEPHY1_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC3_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC3_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC3_GEPHY2_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC3_GEPHY2_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC4_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC4_RX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC4_GEPHY3_TX_CLK>,
++			 <&qca8k_nsscc NSS_CC_MAC4_GEPHY3_RX_CLK>;
++		clock-names = "mac0_tx", "mac0_rx",
++			      "mac0_tx_srds1", "mac0_rx_srds1",
++			      "mac1_tx", "mac1_rx",
++			      "mac1_gephy_tx", "mac1_gephy_rx",
++			      "mac2_tx", "mac2_rx",
++			      "mac2_gephy_tx", "mac2_gephy_rx",
++			      "mac3_tx", "mac3_rx",
++			      "mac3_gephy_tx", "mac3_gephy_rx",
++			      "mac4_tx", "mac4_rx",
++			      "mac4_gephy_tx", "mac4_gephy_rx";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				ethernet = <&xgmac1>;
++				phy-mode = "2500base-x";
++
++				fixed-link {
++					speed = <2500>;
++					full-duplex;
++				};
++			};
++
++			/* 筐体表示 LAN3 = PHY 3 は実機で確認済み（2026-12-16）。LAN1/2 は番号どおりと推定 */
++			port@1 {
++				reg = <1>;
++				label = "lan1";
++				phy-mode = "internal";
++				phy-handle = <&ephy1>;
++			};
++
++			port@2 {
++				reg = <2>;
++				label = "lan2";
++				phy-mode = "internal";
++				phy-handle = <&ephy2>;
++			};
++
++			port@3 {
++				reg = <3>;
++				label = "lan3";
++				phy-mode = "internal";
++				phy-handle = <&ephy3>;
++			};
++
++			/* port@4（PHY 4）は本機では未配線とみられるので記述しない */
++		};
++	};
++};
++
++/* ---- Wi-Fi（オプション D）: 構成は Flint 3（ipq5332-gl-be9300.dts）と同じ ---- */
++
++&pcie1_phy {
++	status = "okay";
++};
++
++&pcie1 {
++	status = "okay";
++
++	pinctrl-0 = <&pcie1_default>;
++	pinctrl-names = "default";
++
++	perst-gpios = <&tlmm 47 GPIO_ACTIVE_LOW>;
++	wake-gpios = <&tlmm 48 GPIO_ACTIVE_LOW>;
++
++	pcie@0 {
++		/* QCN9224（ath12k では QCN9274 系, 17cb:1109）dualmac: MAC0 = 5 GHz, MAC1 = 6 GHz。
++		 * 純正 cnss: board_id 0x1006, qrtr 0x31, host DDR = qcn9224_pcie1（0x51e00000） */
++		wifi1: wifi@0 {
++			compatible = "pci17cb,1109";
++			reg = <0x00010000 0 0 0 0>;
++			memory-region = <&qcn9224_pcie1>, <&mlo_mem>;
++			memory-region-names = "host-ddr-mem", "mlo-global-mem";
++			qcom,ath12k-fw-memory-mode = <1>;
++			qcom,board-id = <0x1006>;
++			nvmem-cells = <&macaddr_art_6 2>;	/* 5G = LAN+2, 6G = LAN+3（ath12k が pdev 番号を足す） */
++			nvmem-cell-names = "mac-address";
++			qcom,num-radios = <2>;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					wifi1_wsi_tx: endpoint {
++						remote-endpoint = <&wifi0_wsi_rx>;
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					wifi1_wsi_rx: endpoint {
++						remote-endpoint = <&wifi0_wsi_tx>;
++					};
++				};
++			};
++		};
++	};
++};
++
++/* IPQ5332 内蔵 2.4 GHz（AHB）。純正 board_id 0x12 = 18 */
++&wifi0 {
++	firmware-name = "ath12k/IPQ5332/hw1.0/q6_fw1.mdt",
++			"ath12k/IPQ5332/hw1.0/iu_fw.mdt";
++	/* q6-region は先頭（ath12k ahb.c が index 0 で UserPD を解決する） */
++	memory-region = <&q6_region>, <&q6_host_ddr>, <&m3_dump>, <&q6_caldb>,
++			<&mlo_mem>, <&q6_etr>;
++	memory-region-names = "q6-region", "host-ddr-mem", "m3-dump", "q6-caldb",
++			      "mlo-global-mem", "q6-etr-dump";
++	qcom,board-id = <18>;
++	nvmem-cells = <&macaddr_art_6 1>;	/* 2.4G = LAN+1 */
++	nvmem-cell-names = "mac-address";
++	qcom,rproc = <&q6v5_wcss>;
++	qcom,wsi-controller;
++	status = "okay";
++
++	ports {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		port@0 {
++			reg = <0>;
++
++			wifi0_wsi_tx: endpoint {
++				remote-endpoint = <&wifi1_wsi_rx>;
++			};
++		};
++
++		port@1 {
++			reg = <1>;
++
++			wifi0_wsi_rx: endpoint {
++				remote-endpoint = <&wifi1_wsi_tx>;
++			};
++		};
++	};
++};
++
++&q6v5_wcss {
++	firmware-name = "ath12k/IPQ5332/hw1.0/q6_fw0.mdt";
++	qcom,bootargs_smem = <507>;
++	qcom,bootargs_version = <2>;
++	upd-firmware-names = "ath12k/IPQ5332/hw1.0/q6_fw1.mdt";
++	status = "okay";
++};
+diff --git a/target/linux/qualcommbe/files/drivers/net/dsa/qca/qca8386.c b/target/linux/qualcommbe/files/drivers/net/dsa/qca/qca8386.c
+new file mode 100644
+index 0000000..cd7c7c7
+--- /dev/null
++++ b/target/linux/qualcommbe/files/drivers/net/dsa/qca/qca8386.c
+@@ -0,0 +1,1105 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * qca8386.c - DSA driver for the Qualcomm QCA8386 ("Manhattan"/MHT) switch
++ *
++ * The QCA8386 integrates a qca8k-family L2 switch core, two SerDes/UNIPHY
++ * instances, four QCA8084 2.5G EPHYs and an NSS clock controller in one
++ * package, all reached over the SoC MDIO bus. On the Linksys SPNMX57
++ * (IPQ5018) the SoC talks to the switch CPU port (port 0) over a forced
++ * 2.5G SGMII+ link and the switch bridges internally to the four EPHYs
++ * (MDIO 1..4).
++ *
++ * Forked from the mainline v6.18 qca8k driver (drivers/net/dsa/qca/qca8k-8xxx.c
++ * + qca8k-common.c), dropping the internal MDIO-master / eth-mgmt paths: on this
++ * chip the four EPHYs are driven by the QCA8084 package driver on the same SoC
++ * mdio1 bus, not through the switch's own MDIO master.
++ *
++ * Confirmed on hardware: the 32-bit indirect MDIO access (page written to
++ * pseudo-PHY 0x18 reg 0x0c - the defining delta from qca8k, which uses reg 0),
++ * device id 0x17, and the CPU port linking to the SoC gmac1 conduit at 2.5G.
++ * The switch-core register offsets are QCA8337/isisc-compatible.
++ *
++ * Note: the NSS clock controller and the PHY package share this indirect MDIO
++ * window, so the page register must never be cached - see qca8386_set_page().
++ *
++ * Copyright (c) 2015, 2019, The Linux Foundation. All rights reserved.
++ * Copyright (c) 2016 John Crispin <john@phrozen.org>
++ * Copyright (c) 2026 Luca C <clubdog123@gmail.com>
++ */
++
++#include <linux/module.h>
++#include <linux/phy.h>
++#include <linux/netdevice.h>
++#include <linux/bitfield.h>
++#include <linux/regmap.h>
++#include <net/dsa.h>
++#include <linux/of.h>
++#include <linux/of_net.h>
++#include <linux/of_mdio.h>
++#include <linux/of_platform.h>
++#include <linux/mdio.h>
++#include <linux/phylink.h>
++#include <linux/gpio/consumer.h>
++#include <linux/clk.h>
++#include <linux/reset.h>
++#include <linux/delay.h>
++#include <linux/if_bridge.h>
++
++/* ---- QCA8386 identity + indirect-MDIO access ---------------------------- */
++
++#define QCA8386_ID				0x17
++/* The defining register-access delta from qca8k: page -> phy 0x18 reg 0x0c
++ * (qca8k writes the page to reg 0), confirmed on the live bus.
++ */
++#define QCA8386_MDIO_PAGE_REG			0x0c
++
++/* CPU port 0 + four user ports (1..4). qca8k has 7 (two CPU). */
++#define QCA8386_NUM_PORTS			5
++#define QCA8386_CPU_PORT			0
++
++/* ---- Switch-core registers (QCA8337/isisc-family) ---------------------- */
++
++#define QCA8386_REG_MASK_CTRL			0x000
++#define   QCA8386_MASK_CTRL_REV_ID_MASK		GENMASK(7, 0)
++#define   QCA8386_MASK_CTRL_REV_ID(x)		FIELD_GET(QCA8386_MASK_CTRL_REV_ID_MASK, x)
++#define   QCA8386_MASK_CTRL_DEVICE_ID_MASK	GENMASK(15, 8)
++#define   QCA8386_MASK_CTRL_DEVICE_ID(x)	FIELD_GET(QCA8386_MASK_CTRL_DEVICE_ID_MASK, x)
++
++#define QCA8386_REG_PORT_STATUS(_i)		(0x07c + (_i) * 4)
++#define   QCA8386_PORT_STATUS_SPEED		GENMASK(1, 0)
++#define   QCA8386_PORT_STATUS_SPEED_10		0
++#define   QCA8386_PORT_STATUS_SPEED_100		0x1
++#define   QCA8386_PORT_STATUS_SPEED_1000	0x2
++/* 2.5G is NOT a distinct code: the switch-core MAC reuses the 1000 code (2)
++ * and the real rate comes from the SerDes. (SSDK: MHT_PORT_SPEED_2500M ==
++ * MHT_PORT_SPEED_1000M == 2.)
++ */
++#define   QCA8386_PORT_STATUS_SPEED_2500	QCA8386_PORT_STATUS_SPEED_1000
++#define   QCA8386_PORT_STATUS_TXMAC		BIT(2)
++#define   QCA8386_PORT_STATUS_RXMAC		BIT(3)
++#define   QCA8386_PORT_STATUS_TXFLOW		BIT(4)
++#define   QCA8386_PORT_STATUS_RXFLOW		BIT(5)
++#define   QCA8386_PORT_STATUS_DUPLEX		BIT(6)
++#define   QCA8386_PORT_STATUS_LINK_AUTO		BIT(9)
++
++#define QCA8386_REG_PORT_HDR_CTRL(_i)		(0x9c + (_i) * 4)
++#define   QCA8386_PORT_HDR_CTRL_RX_MASK		GENMASK(3, 2)
++#define   QCA8386_PORT_HDR_CTRL_TX_MASK		GENMASK(1, 0)
++#define   QCA8386_PORT_HDR_CTRL_ALL		2
++
++#define QCA8386_REG_GLOBAL_FW_CTRL0		0x620
++#define   QCA8386_GLOBAL_FW_CTRL0_CPU_PORT_EN	BIT(10)
++
++#define QCA8386_REG_GLOBAL_FW_CTRL1		0x624
++#define   QCA8386_FW_CTRL1_IGMP_DP_MASK		GENMASK(30, 24)
++#define   QCA8386_FW_CTRL1_BC_DP_MASK		GENMASK(22, 16)
++#define   QCA8386_FW_CTRL1_MC_DP_MASK		GENMASK(14, 8)
++#define   QCA8386_FW_CTRL1_UC_DP_MASK		GENMASK(6, 0)
++
++#define QCA8386_PORT_LOOKUP_CTRL(_i)		(0x660 + (_i) * 0xc)
++#define   QCA8386_PORT_LOOKUP_MEMBER		GENMASK(6, 0)
++#define   QCA8386_PORT_LOOKUP_STATE_MASK	GENMASK(18, 16)
++#define   QCA8386_PORT_LOOKUP_STATE(x)		FIELD_PREP(QCA8386_PORT_LOOKUP_STATE_MASK, x)
++#define   QCA8386_PORT_LOOKUP_STATE_DISABLED	QCA8386_PORT_LOOKUP_STATE(0x0)
++#define   QCA8386_PORT_LOOKUP_STATE_BLOCKING	QCA8386_PORT_LOOKUP_STATE(0x1)
++#define   QCA8386_PORT_LOOKUP_STATE_LISTENING	QCA8386_PORT_LOOKUP_STATE(0x2)
++#define   QCA8386_PORT_LOOKUP_STATE_LEARNING	QCA8386_PORT_LOOKUP_STATE(0x3)
++#define   QCA8386_PORT_LOOKUP_STATE_FORWARD	QCA8386_PORT_LOOKUP_STATE(0x4)
++#define   QCA8386_PORT_LOOKUP_LEARN		BIT(20)
++
++#define QCA8386_PORT_VID_DEF			1
++#define QCA8386_REG_PORT_VLAN_CTRL0(_i)		(0x420 + (_i) * 8)
++#define   QCA8386_PORT_VLAN_CVID(x)		FIELD_PREP(GENMASK(27, 16), x)
++#define   QCA8386_PORT_VLAN_SVID(x)		FIELD_PREP(GENMASK(11, 0), x)
++#define QCA8386_EGRESS_VLAN(x)			(0x0c70 + (4 * ((x) / 2)))
++#define   QCA8386_EGREES_VLAN_PORT_SHIFT(_i)	(16 * ((_i) % 2))
++#define   QCA8386_EGREES_VLAN_PORT_MASK(_i)	(GENMASK(11, 0) << QCA8386_EGREES_VLAN_PORT_SHIFT(_i))
++#define   QCA8386_EGREES_VLAN_PORT(_i, x)	((x) << QCA8386_EGREES_VLAN_PORT_SHIFT(_i))
++
++/* Upper bound of the switch-core register window. */
++#define QCA8386_MAX_REGISTER			0x16ac
++
++struct qca8386_info {
++	u8 id;
++	const char *name;
++};
++
++/* The switch core plus MAC0..MAC5 TX/RX, in the order the vendor SSDK pulses
++ * them in qca_mht_switch_reset().
++ */
++#define QCA8386_NUM_RESETS	13
++
++static const char * const qca8386_reset_names[QCA8386_NUM_RESETS] = {
++	"switch_core",
++	"mac0_tx", "mac0_rx",
++	"mac1_tx", "mac1_rx",
++	"mac2_tx", "mac2_rx",
++	"mac3_tx", "mac3_rx",
++	"mac4_tx", "mac4_rx",
++	"mac5_tx", "mac5_rx",
++};
++
++/* Four datapath clocks per port, in DT order: tx, rx, then the two that feed
++ * the port's line side (SerDes on the CPU port, internal GEPHY on the user
++ * ports). Port N's tx clock is index N * QCA8386_CLKS_PER_PORT.
++ */
++#define QCA8386_CLKS_PER_PORT	4
++#define QCA8386_NUM_CLKS	(QCA8386_NUM_PORTS * QCA8386_CLKS_PER_PORT)
++
++static const char * const qca8386_clk_names[QCA8386_NUM_CLKS] = {
++	"mac0_tx", "mac0_rx", "mac0_tx_srds1", "mac0_rx_srds1",
++	"mac1_tx", "mac1_rx", "mac1_gephy_tx", "mac1_gephy_rx",
++	"mac2_tx", "mac2_rx", "mac2_gephy_tx", "mac2_gephy_rx",
++	"mac3_tx", "mac3_rx", "mac3_gephy_tx", "mac3_gephy_rx",
++	"mac4_tx", "mac4_rx", "mac4_gephy_tx", "mac4_gephy_rx",
++};
++
++/* Datapath clock rates, from the vendor's UQXGMII_SPEED_*_CLK defines. */
++#define QCA8386_CLK_RATE_2500M	312500000UL
++#define QCA8386_CLK_RATE_1000M	125000000UL
++#define QCA8386_CLK_RATE_100M	25000000UL
++#define QCA8386_CLK_RATE_10M	2500000UL
++
++struct qca8386_priv {
++	struct device *dev;
++	struct mii_bus *bus;
++	struct regmap *regmap;
++	struct dsa_switch *ds;
++	const struct qca8386_info *info;
++
++	struct reset_control_bulk_data resets[QCA8386_NUM_RESETS];
++	struct clk_bulk_data clks[QCA8386_NUM_CLKS];
++
++	struct mutex reg_mutex;
++
++	/* CPU-port clock retiming is deferred until the conduit is up: the
++	 * nss_cc mac0 RCGs source their clock from the SerDes facing the SoC,
++	 * which only starts toggling once the SoC side (PPE) has brought its
++	 * PCS up. Switching the mux earlier leaves the RCG update pending and
++	 * trips "rcg didn't update its configuration" warnings.
++	 */
++	struct mutex cpu_clk_lock;
++	int cpu_port_speed;
++	bool conduit_up;
++
++	u8 switch_id;
++	u8 switch_revision;
++};
++
++/* ---- 32-bit indirect MDIO ------------------------------------------------
++ *
++ * The QCA8386 is addressed like the rest of the QCA8084 package, NOT like the
++ * QCA8337 this driver was forked from. For a switch-core byte offset:
++ *
++ *   page    = (offset >> 8) & 0xffff  -> pseudo-PHY 0x18, reg 0x0c
++ *   phy_id  = 0x10 | ((offset >> 5) & 0x7)
++ *   reg     =  offset       & 0x1f    -> low 16 bits
++ *   reg | QCA8386_MII_REG_UPPER_16    -> high 16 bits
++ *
++ * qca8k halves the offset when computing the register and puts the upper half
++ * at reg + 1; both are wrong here. See __qca8084_mii_read()/__qca8084_set_page()
++ * in drivers/net/phy/qcom/qca808x.c, which drive this same chip.
++ *
++ * Getting this wrong is silent and very misleading: offset 0 decodes
++ * identically under both schemes, so MASK_CTRL reads back a perfectly correct
++ * chip ID while every other register reads 0 - and a write puts the low half
++ * and then the high half into the *same* register, so the high half clobbers
++ * the low one and nothing ever sticks.
++ */
++
++#define QCA8386_MII_REG_UPPER_16	BIT(1)
++
++static void
++qca8386_split_addr(u32 regaddr, u16 *r1, u16 *r2, u16 *page)
++{
++	*r1 = regaddr & 0x1f;
++	*r2 = (regaddr >> 5) & 0x7;
++	*page = (regaddr >> 8) & 0xffff;
++}
++
++static int
++qca8386_mii_write_lo(struct mii_bus *bus, int phy_id, u32 regnum, u32 val)
++{
++	int ret;
++	u16 lo;
++
++	lo = val & 0xffff;
++	ret = bus->write(bus, phy_id, regnum, lo);
++	if (ret < 0)
++		dev_err_ratelimited(&bus->dev,
++				    "failed to write qca8386 32bit lo register\n");
++
++	return ret;
++}
++
++static int
++qca8386_mii_write_hi(struct mii_bus *bus, int phy_id, u32 regnum, u32 val)
++{
++	int ret;
++	u16 hi;
++
++	hi = (u16)(val >> 16);
++	ret = bus->write(bus, phy_id, regnum, hi);
++	if (ret < 0)
++		dev_err_ratelimited(&bus->dev,
++				    "failed to write qca8386 32bit hi register\n");
++
++	return ret;
++}
++
++static int
++qca8386_mii_read_lo(struct mii_bus *bus, int phy_id, u32 regnum, u32 *val)
++{
++	int ret;
++
++	ret = bus->read(bus, phy_id, regnum);
++	if (ret < 0)
++		goto err;
++
++	*val = ret & 0xffff;
++	return 0;
++
++err:
++	dev_err_ratelimited(&bus->dev,
++			    "failed to read qca8386 32bit lo register\n");
++	*val = 0;
++
++	return ret;
++}
++
++static int
++qca8386_mii_read_hi(struct mii_bus *bus, int phy_id, u32 regnum, u32 *val)
++{
++	int ret;
++
++	ret = bus->read(bus, phy_id, regnum);
++	if (ret < 0)
++		goto err;
++
++	*val = ret << 16;
++	return 0;
++
++err:
++	dev_err_ratelimited(&bus->dev,
++			    "failed to read qca8386 32bit hi register\n");
++	*val = 0;
++
++	return ret;
++}
++
++static int
++qca8386_mii_read32(struct mii_bus *bus, int phy_id, u32 regnum, u32 *val)
++{
++	u32 hi, lo;
++	int ret;
++
++	*val = 0;
++
++	ret = qca8386_mii_read_lo(bus, phy_id, regnum, &lo);
++	if (ret < 0)
++		goto err;
++
++	ret = qca8386_mii_read_hi(bus, phy_id,
++				  regnum | QCA8386_MII_REG_UPPER_16, &hi);
++	if (ret < 0)
++		goto err;
++
++	*val = lo | hi;
++
++err:
++	return ret;
++}
++
++static void
++qca8386_mii_write32(struct mii_bus *bus, int phy_id, u32 regnum, u32 val)
++{
++	if (qca8386_mii_write_lo(bus, phy_id, regnum, val) < 0)
++		return;
++
++	qca8386_mii_write_hi(bus, phy_id,
++			     regnum | QCA8386_MII_REG_UPPER_16, val);
++}
++
++static int
++qca8386_set_page(struct qca8386_priv *priv, u16 page)
++{
++	struct mii_bus *bus = priv->bus;
++	int ret;
++
++	/* Always write the page - do NOT cache it.
++	 *
++	 * qca8k caches the current page to save an MDIO write, which is safe
++	 * there because the switch owns its bus. Here the QCA8386's internal
++	 * NSS clock controller (nsscc-qca8k) and the QCA8084 PHY package sit
++	 * behind the SAME indirect window and write this very page register
++	 * without updating our cache. A cached page therefore goes stale the
++	 * moment nsscc touches the bus, and the next access would skip the
++	 * page write and read/write the WRONG page.
++	 */
++	/* THE defining QCA8386 delta: page register is 0x0c, not 0. */
++	ret = bus->write(bus, 0x18, QCA8386_MDIO_PAGE_REG, page);
++	if (ret < 0) {
++		dev_err_ratelimited(&bus->dev,
++				    "failed to set qca8386 page\n");
++		return ret;
++	}
++
++	usleep_range(1000, 2000);
++	return 0;
++}
++
++static int
++qca8386_read_mii(struct qca8386_priv *priv, u32 reg, u32 *val)
++{
++	struct mii_bus *bus = priv->bus;
++	u16 r1, r2, page;
++	int ret;
++
++	qca8386_split_addr(reg, &r1, &r2, &page);
++
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = qca8386_set_page(priv, page);
++	if (ret < 0)
++		goto exit;
++
++	ret = qca8386_mii_read32(bus, 0x10 | r2, r1, val);
++
++exit:
++	mutex_unlock(&bus->mdio_lock);
++	return ret;
++}
++
++static int
++qca8386_write_mii(struct qca8386_priv *priv, u32 reg, u32 val)
++{
++	struct mii_bus *bus = priv->bus;
++	u16 r1, r2, page;
++	int ret;
++
++	qca8386_split_addr(reg, &r1, &r2, &page);
++
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = qca8386_set_page(priv, page);
++	if (ret < 0)
++		goto exit;
++
++	qca8386_mii_write32(bus, 0x10 | r2, r1, val);
++
++exit:
++	mutex_unlock(&bus->mdio_lock);
++	return ret;
++}
++
++static int
++qca8386_regmap_update_bits_mii(struct qca8386_priv *priv, u32 reg,
++			       u32 mask, u32 write_val)
++{
++	struct mii_bus *bus = priv->bus;
++	u16 r1, r2, page;
++	u32 val;
++	int ret;
++
++	qca8386_split_addr(reg, &r1, &r2, &page);
++
++	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
++
++	ret = qca8386_set_page(priv, page);
++	if (ret < 0)
++		goto exit;
++
++	ret = qca8386_mii_read32(bus, 0x10 | r2, r1, &val);
++	if (ret < 0)
++		goto exit;
++
++	val &= ~mask;
++	val |= write_val;
++	qca8386_mii_write32(bus, 0x10 | r2, r1, val);
++
++exit:
++	mutex_unlock(&bus->mdio_lock);
++
++	return ret;
++}
++
++static int
++qca8386_bulk_read(void *ctx, const void *reg_buf, size_t reg_len,
++		  void *val_buf, size_t val_len)
++{
++	int i, count = val_len / sizeof(u32), ret;
++	struct qca8386_priv *priv = ctx;
++	u32 reg = *(u16 *)reg_buf;
++
++	for (i = 0; i < count; i++, reg += sizeof(u32)) {
++		ret = qca8386_read_mii(priv, reg, val_buf + i);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int
++qca8386_bulk_gather_write(void *ctx, const void *reg_buf, size_t reg_len,
++			  const void *val_buf, size_t val_len)
++{
++	int i, count = val_len / sizeof(u32), ret;
++	struct qca8386_priv *priv = ctx;
++	u32 reg = *(u16 *)reg_buf;
++	u32 *val = (u32 *)val_buf;
++
++	for (i = 0; i < count; i++, reg += sizeof(u32), val++) {
++		ret = qca8386_write_mii(priv, reg, *val);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int
++qca8386_bulk_write(void *ctx, const void *data, size_t bytes)
++{
++	return qca8386_bulk_gather_write(ctx, data, sizeof(u16),
++					data + sizeof(u16), bytes - sizeof(u16));
++}
++
++static int
++qca8386_regmap_update_bits(void *ctx, u32 reg, u32 mask, u32 write_val)
++{
++	struct qca8386_priv *priv = ctx;
++
++	return qca8386_regmap_update_bits_mii(priv, reg, mask, write_val);
++}
++
++static const struct regmap_config qca8386_regmap_config = {
++	.reg_bits = 16,
++	.val_bits = 32,
++	.reg_stride = 4,
++	.max_register = QCA8386_MAX_REGISTER,
++	.read = qca8386_bulk_read,
++	.write = qca8386_bulk_write,
++	.reg_update_bits = qca8386_regmap_update_bits,
++	.disable_locking = true, /* locking handled by the read/write helpers */
++	.cache_type = REGCACHE_NONE,
++	.max_raw_read = 32,
++	/* ATU regs suffer from a bug where some data is not correctly written;
++	 * disable bulk write to correctly write ATU entries.
++	 */
++	.use_single_write = true,
++};
++
++/* ---- register helpers -------------------------------------------------- */
++
++static int qca8386_read(struct qca8386_priv *priv, u32 reg, u32 *val)
++{
++	return regmap_read(priv->regmap, reg, val);
++}
++
++static int qca8386_write(struct qca8386_priv *priv, u32 reg, u32 val)
++{
++	return regmap_write(priv->regmap, reg, val);
++}
++
++static int qca8386_rmw(struct qca8386_priv *priv, u32 reg, u32 mask, u32 write_val)
++{
++	return regmap_update_bits(priv->regmap, reg, mask, write_val);
++}
++
++static int qca8386_read_switch_id(struct qca8386_priv *priv)
++{
++	u32 val;
++	u8 id;
++	int ret;
++
++	if (!priv->info)
++		return -ENODEV;
++
++	ret = qca8386_read(priv, QCA8386_REG_MASK_CTRL, &val);
++	if (ret < 0)
++		return -ENODEV;
++
++	id = QCA8386_MASK_CTRL_DEVICE_ID(val);
++	if (id != priv->info->id) {
++		dev_err(priv->dev,
++			"Switch id detected %x but expected %x\n",
++			id, priv->info->id);
++		return -ENODEV;
++	}
++
++	priv->switch_id = id;
++	priv->switch_revision = QCA8386_MASK_CTRL_REV_ID(val);
++
++	dev_info(priv->dev, "%s: detected QCA8386 (id 0x%02x rev 0x%02x)\n",
++		 priv->info->name, priv->switch_id, priv->switch_revision);
++
++	return 0;
++}
++
++/* Retime a port's MAC datapath clocks for the negotiated link speed. The
++ * vendor does this in mht_port_speed_clock_set() on every link change; the
++ * RCGs pick their own parent from the requested rate, so we only ever set a
++ * rate and never a parent.
++ */
++static void qca8386_port_clk_rate_set(struct qca8386_priv *priv, int port,
++				      int speed)
++{
++	int idx = port * QCA8386_CLKS_PER_PORT;
++	unsigned long rate;
++	int ret;
++
++	switch (speed) {
++	case SPEED_2500:
++		rate = QCA8386_CLK_RATE_2500M;
++		break;
++	case SPEED_1000:
++		rate = QCA8386_CLK_RATE_1000M;
++		break;
++	case SPEED_100:
++		rate = QCA8386_CLK_RATE_100M;
++		break;
++	case SPEED_10:
++		rate = QCA8386_CLK_RATE_10M;
++		break;
++	default:
++		return;
++	}
++
++	/* tx then rx - the DT order the clk_names table encodes. */
++	ret = clk_set_rate(priv->clks[idx].clk, rate);
++	if (ret)
++		dev_warn(priv->dev, "port %d: tx clock -> %lu Hz failed: %d\n",
++			 port, rate, ret);
++
++	ret = clk_set_rate(priv->clks[idx + 1].clk, rate);
++	if (ret)
++		dev_warn(priv->dev, "port %d: rx clock -> %lu Hz failed: %d\n",
++			 port, rate, ret);
++}
++
++static void qca8386_port_set_status(struct qca8386_priv *priv, int port, int enable)
++{
++	u32 mask = QCA8386_PORT_STATUS_TXMAC | QCA8386_PORT_STATUS_RXMAC;
++
++	if (enable)
++		qca8386_rmw(priv, QCA8386_REG_PORT_STATUS(port), 0, mask);
++	else
++		qca8386_rmw(priv, QCA8386_REG_PORT_STATUS(port), mask, 0);
++}
++
++/* ---- DSA / phylink ops ------------------------------------------------- */
++
++static enum dsa_tag_protocol
++qca8386_get_tag_protocol(struct dsa_switch *ds, int port,
++			 enum dsa_tag_protocol mp)
++{
++	return DSA_TAG_PROTO_QCA;
++}
++
++static int qca8386_setup(struct dsa_switch *ds)
++{
++	struct qca8386_priv *priv = ds->priv;
++	struct dsa_port *dp;
++	u32 val;
++	int ret;
++
++	/* Everything below this point is a write into the switch core, and the
++	 * core is still held in reset at this stage: its registers read back 0
++	 * and writes are silently dropped (the MDIO window itself works - the
++	 * chip ID register reads correctly). The vendor SSDK pulses the switch
++	 * core and every MAC reset in qca_mht_switch_reset(), immediately after
++	 * the SerDes/interface-mode init and immediately before
++	 * qca_switch_init(). Same sequence, same place.
++	 */
++	ret = reset_control_bulk_reset(QCA8386_NUM_RESETS, priv->resets);
++	if (ret) {
++		dev_err(priv->dev, "failed to reset switch core: %d\n", ret);
++		return ret;
++	}
++
++	/* The core needs a moment before it answers on the register bus. */
++	usleep_range(1000, 2000);
++
++	/* Ungate the datapath. Nothing else in the tree consumes these, so
++	 * without this clk_disable_unused() switches them off again shortly
++	 * after boot and no frame ever moves.
++	 */
++	ret = clk_bulk_prepare_enable(QCA8386_NUM_CLKS, priv->clks);
++	if (ret) {
++		dev_err(priv->dev, "failed to enable port clocks: %d\n", ret);
++		return ret;
++	}
++
++	/* Enable the CPU port. */
++	ret = qca8386_rmw(priv, QCA8386_REG_GLOBAL_FW_CTRL0,
++			  QCA8386_GLOBAL_FW_CTRL0_CPU_PORT_EN,
++			  QCA8386_GLOBAL_FW_CTRL0_CPU_PORT_EN);
++	if (ret)
++		goto err_clk_disable;
++
++	/* QCA header mode (tx+rx) on the CPU port so DSA tagging works. */
++	ret = qca8386_rmw(priv, QCA8386_REG_PORT_HDR_CTRL(QCA8386_CPU_PORT),
++			  QCA8386_PORT_HDR_CTRL_RX_MASK | QCA8386_PORT_HDR_CTRL_TX_MASK,
++			  FIELD_PREP(QCA8386_PORT_HDR_CTRL_RX_MASK, QCA8386_PORT_HDR_CTRL_ALL) |
++			  FIELD_PREP(QCA8386_PORT_HDR_CTRL_TX_MASK, QCA8386_PORT_HDR_CTRL_ALL));
++	if (ret)
++		goto err_clk_disable;
++
++	/* Start from a clean slate: no port forwards anywhere, and every user
++	 * port's MAC is off until DSA enables it.
++	 */
++	dsa_switch_for_each_port(dp, ds) {
++		ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(dp->index),
++				  QCA8386_PORT_LOOKUP_MEMBER, 0);
++		if (ret)
++			goto err_clk_disable;
++	}
++
++	dsa_switch_for_each_user_port(dp, ds)
++		qca8386_port_set_status(priv, dp->index, 0);
++
++	/* Flood unknown unicast/multicast/broadcast/IGMP to the CPU port. */
++	ret = qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1,
++			    FIELD_PREP(QCA8386_FW_CTRL1_IGMP_DP_MASK, dsa_cpu_ports(ds)) |
++			    FIELD_PREP(QCA8386_FW_CTRL1_BC_DP_MASK, dsa_cpu_ports(ds)) |
++			    FIELD_PREP(QCA8386_FW_CTRL1_MC_DP_MASK, dsa_cpu_ports(ds)) |
++			    FIELD_PREP(QCA8386_FW_CTRL1_UC_DP_MASK, dsa_cpu_ports(ds)));
++	if (ret)
++		goto err_clk_disable;
++
++	/* Standalone user ports: each one talks only to the CPU port, and the
++	 * CPU port is a member of each of them. Also give every port a default
++	 * egress VID so port-based VLAN behaves.
++	 */
++	dsa_switch_for_each_user_port(dp, ds) {
++		u8 port = dp->index, cpu_port = dp->cpu_dp->index;
++
++		ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(port),
++				  QCA8386_PORT_LOOKUP_MEMBER, BIT(cpu_port));
++		if (ret)
++			goto err_clk_disable;
++
++		ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(cpu_port),
++				  BIT(port), BIT(port));
++		if (ret)
++			goto err_clk_disable;
++
++		ret = qca8386_rmw(priv, QCA8386_EGRESS_VLAN(port),
++				  QCA8386_EGREES_VLAN_PORT_MASK(port),
++				  QCA8386_EGREES_VLAN_PORT(port, QCA8386_PORT_VID_DEF));
++		if (ret)
++			goto err_clk_disable;
++
++		ret = qca8386_write(priv, QCA8386_REG_PORT_VLAN_CTRL0(port),
++				    QCA8386_PORT_VLAN_CVID(QCA8386_PORT_VID_DEF) |
++				    QCA8386_PORT_VLAN_SVID(QCA8386_PORT_VID_DEF));
++		if (ret)
++			goto err_clk_disable;
++	}
++
++	/* Read one of the registers we just wrote straight back. Before the
++	 * switch-core reset this read returned 0 no matter what we wrote, so it
++	 * is the cheapest proof in dmesg that the core is actually alive.
++	 */
++	ret = qca8386_read(priv, QCA8386_REG_GLOBAL_FW_CTRL0, &val);
++	if (ret)
++		goto err_clk_disable;
++
++	dev_info(priv->dev,
++		 "qca8386 setup complete (CPU port + %d user ports), FW_CTRL0=0x%08x\n",
++		 QCA8386_NUM_PORTS - 1, val);
++
++	if (!val)
++		dev_warn(priv->dev,
++			 "switch core still reads back zero - core may be held in reset\n");
++
++	return 0;
++
++err_clk_disable:
++	clk_bulk_disable_unprepare(QCA8386_NUM_CLKS, priv->clks);
++
++	return ret;
++}
++
++/* Bridge offload.
++ *
++ * Without this the switch never learns that lan1..lanN are bridged: setup()
++ * leaves every user port a member of the CPU port only, so LAN-to-LAN frames
++ * are punted to the CPU, bridged in software and punted back - crossing the
++ * 2.5G conduit twice and capping port-to-port throughput at whatever the A53
++ * can forward. Joining the ports in the switch's own port-member mask keeps
++ * that traffic entirely inside the switch fabric.
++ */
++static int qca8386_update_port_member(struct qca8386_priv *priv, int port,
++				      const struct net_device *bridge_dev,
++				      bool join)
++{
++	struct dsa_port *dp = dsa_to_port(priv->ds, port), *other_dp;
++	u32 port_mask = BIT(dp->cpu_dp->index);
++	int i, ret;
++
++	for (i = 0; i < QCA8386_NUM_PORTS; i++) {
++		if (i == port || dsa_is_cpu_port(priv->ds, i))
++			continue;
++
++		other_dp = dsa_to_port(priv->ds, i);
++		if (!dsa_port_offloads_bridge_dev(other_dp, bridge_dev))
++			continue;
++
++		/* add/remove this port to/from the other port's member mask */
++		if (join) {
++			port_mask |= BIT(i);
++			ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(i),
++					  BIT(port), BIT(port));
++		} else {
++			ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(i),
++					  BIT(port), 0);
++		}
++		if (ret)
++			return ret;
++	}
++
++	/* and all the other bridged ports into this port's member mask */
++	return qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(port),
++			   QCA8386_PORT_LOOKUP_MEMBER, port_mask);
++}
++
++static int qca8386_port_bridge_join(struct dsa_switch *ds, int port,
++				    struct dsa_bridge bridge,
++				    bool *tx_fwd_offload,
++				    struct netlink_ext_ack *extack)
++{
++	struct qca8386_priv *priv = ds->priv;
++
++	return qca8386_update_port_member(priv, port, bridge.dev, true);
++}
++
++static void qca8386_port_bridge_leave(struct dsa_switch *ds, int port,
++				      struct dsa_bridge bridge)
++{
++	struct qca8386_priv *priv = ds->priv;
++	int ret;
++
++	ret = qca8386_update_port_member(priv, port, bridge.dev, false);
++	if (ret)
++		dev_err(priv->dev,
++			"failed to update port member on bridge leave: %d\n",
++			ret);
++}
++
++static void qca8386_phylink_get_caps(struct dsa_switch *ds, int port,
++				     struct phylink_config *config)
++{
++	switch (port) {
++	case QCA8386_CPU_PORT: /* SoC uplink: forced 2.5G SGMII+ */
++		__set_bit(PHY_INTERFACE_MODE_SGMII, config->supported_interfaces);
++		__set_bit(PHY_INTERFACE_MODE_2500BASEX, config->supported_interfaces);
++		break;
++	case 1:
++	case 2:
++	case 3:
++	case 4: /* user ports face external QCA8084 EPHYs */
++		__set_bit(PHY_INTERFACE_MODE_SGMII, config->supported_interfaces);
++		__set_bit(PHY_INTERFACE_MODE_2500BASEX, config->supported_interfaces);
++		break;
++	default:
++		dev_warn(ds->dev, "invalid port %d\n", port);
++		return;
++	}
++
++	config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
++				   MAC_10 | MAC_100 | MAC_1000FD | MAC_2500FD;
++}
++
++static void
++qca8386_phylink_mac_config(struct phylink_config *config, unsigned int mode,
++			   const struct phylink_link_state *state)
++{
++	/* The CPU-port SerDes is configured by the QCA8084 package driver. */
++}
++
++static void
++qca8386_phylink_mac_link_down(struct phylink_config *config, unsigned int mode,
++			      phy_interface_t interface)
++{
++	struct dsa_port *dp = dsa_phylink_to_port(config);
++	struct qca8386_priv *priv = dp->ds->priv;
++
++	qca8386_port_set_status(priv, dp->index, 0);
++}
++
++static void
++qca8386_phylink_mac_link_up(struct phylink_config *config,
++			    struct phy_device *phydev, unsigned int mode,
++			    phy_interface_t interface, int speed, int duplex,
++			    bool tx_pause, bool rx_pause)
++{
++	struct dsa_port *dp = dsa_phylink_to_port(config);
++	struct qca8386_priv *priv = dp->ds->priv;
++	int port = dp->index;
++	u32 reg;
++
++	/* Retime the datapath before the MAC is allowed to pass traffic. */
++	if (dsa_port_is_cpu(dp)) {
++		mutex_lock(&priv->cpu_clk_lock);
++		priv->cpu_port_speed = speed;
++		if (priv->conduit_up)
++			qca8386_port_clk_rate_set(priv, port, speed);
++		mutex_unlock(&priv->cpu_clk_lock);
++	} else {
++		qca8386_port_clk_rate_set(priv, port, speed);
++	}
++
++	if (phylink_autoneg_inband(mode)) {
++		reg = QCA8386_PORT_STATUS_LINK_AUTO;
++	} else {
++		switch (speed) {
++		case SPEED_10:
++			reg = QCA8386_PORT_STATUS_SPEED_10;
++			break;
++		case SPEED_100:
++			reg = QCA8386_PORT_STATUS_SPEED_100;
++			break;
++		case SPEED_1000:
++			reg = QCA8386_PORT_STATUS_SPEED_1000;
++			break;
++		case SPEED_2500:
++			/* switch-core MAC reuses the 1000 code; rate is set by
++			 * the SerDes.
++			 */
++			reg = QCA8386_PORT_STATUS_SPEED_2500;
++			break;
++		default:
++			reg = QCA8386_PORT_STATUS_LINK_AUTO;
++			break;
++		}
++
++		if (duplex == DUPLEX_FULL)
++			reg |= QCA8386_PORT_STATUS_DUPLEX;
++
++		if (rx_pause || dsa_port_is_cpu(dp))
++			reg |= QCA8386_PORT_STATUS_RXFLOW;
++
++		if (tx_pause || dsa_port_is_cpu(dp))
++			reg |= QCA8386_PORT_STATUS_TXFLOW;
++	}
++
++	reg |= QCA8386_PORT_STATUS_TXMAC | QCA8386_PORT_STATUS_RXMAC;
++
++	qca8386_write(priv, QCA8386_REG_PORT_STATUS(port), reg);
++}
++
++static const struct phylink_mac_ops qca8386_phylink_mac_ops = {
++	.mac_config	= qca8386_phylink_mac_config,
++	.mac_link_down	= qca8386_phylink_mac_link_down,
++	.mac_link_up	= qca8386_phylink_mac_link_up,
++};
++
++static int qca8386_port_enable(struct dsa_switch *ds, int port,
++			       struct phy_device *phy)
++{
++	qca8386_port_set_status(ds->priv, port, 1);
++
++	return 0;
++}
++
++static void qca8386_port_disable(struct dsa_switch *ds, int port)
++{
++	qca8386_port_set_status(ds->priv, port, 0);
++}
++
++/* DSA drives even a standalone user port to BR_STATE_FORWARDING on link-up
++ * through this op. Without it PORT_LOOKUP_STATE never leaves its reset value
++ * and the user ports stay silent even though their membership is set.
++ */
++static void qca8386_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
++{
++	struct qca8386_priv *priv = ds->priv;
++	u32 stp_state;
++
++	switch (state) {
++	case BR_STATE_DISABLED:
++		stp_state = QCA8386_PORT_LOOKUP_STATE_DISABLED;
++		break;
++	case BR_STATE_BLOCKING:
++		stp_state = QCA8386_PORT_LOOKUP_STATE_BLOCKING;
++		break;
++	case BR_STATE_LISTENING:
++		stp_state = QCA8386_PORT_LOOKUP_STATE_LISTENING;
++		break;
++	case BR_STATE_LEARNING:
++		stp_state = QCA8386_PORT_LOOKUP_STATE_LEARNING;
++		break;
++	case BR_STATE_FORWARDING:
++	default:
++		stp_state = QCA8386_PORT_LOOKUP_STATE_FORWARD;
++		break;
++	}
++
++	qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(port),
++		    QCA8386_PORT_LOOKUP_STATE_MASK, stp_state);
++}
++
++static void qca8386_teardown(struct dsa_switch *ds)
++{
++	struct qca8386_priv *priv = ds->priv;
++
++	clk_bulk_disable_unprepare(QCA8386_NUM_CLKS, priv->clks);
++}
++
++static void qca8386_conduit_state_change(struct dsa_switch *ds,
++					 const struct net_device *conduit,
++					 bool operational)
++{
++	struct qca8386_priv *priv = ds->priv;
++
++	mutex_lock(&priv->cpu_clk_lock);
++	priv->conduit_up = operational;
++	if (operational && priv->cpu_port_speed)
++		qca8386_port_clk_rate_set(priv, QCA8386_CPU_PORT,
++					  priv->cpu_port_speed);
++	mutex_unlock(&priv->cpu_clk_lock);
++}
++
++static const struct dsa_switch_ops qca8386_switch_ops = {
++	.get_tag_protocol	= qca8386_get_tag_protocol,
++	.setup			= qca8386_setup,
++	.teardown		= qca8386_teardown,
++	.phylink_get_caps	= qca8386_phylink_get_caps,
++	.port_enable		= qca8386_port_enable,
++	.port_disable		= qca8386_port_disable,
++	.port_stp_state_set	= qca8386_port_stp_state_set,
++	.port_bridge_join	= qca8386_port_bridge_join,
++	.port_bridge_leave	= qca8386_port_bridge_leave,
++	.conduit_state_change	= qca8386_conduit_state_change,
++};
++
++/* ---- probe / remove ---------------------------------------------------- */
++
++static int qca8386_sw_probe(struct mdio_device *mdiodev)
++{
++	struct qca8386_priv *priv;
++	int ret, i;
++
++	priv = devm_kzalloc(&mdiodev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = &mdiodev->dev;
++	priv->bus = mdiodev->bus;
++	priv->info = of_device_get_match_data(priv->dev);
++	if (!priv->info)
++		return -EINVAL;
++
++	/* Claimed here rather than in setup() so that we defer cleanly if the
++	 * nsscc clock/reset provider has not probed yet.
++	 */
++	for (i = 0; i < QCA8386_NUM_RESETS; i++)
++		priv->resets[i].id = qca8386_reset_names[i];
++
++	ret = devm_reset_control_bulk_get_exclusive(priv->dev, QCA8386_NUM_RESETS,
++						    priv->resets);
++	if (ret)
++		return dev_err_probe(priv->dev, ret,
++				     "failed to get switch core/MAC resets\n");
++
++	for (i = 0; i < QCA8386_NUM_CLKS; i++)
++		priv->clks[i].id = qca8386_clk_names[i];
++
++	ret = devm_clk_bulk_get(priv->dev, QCA8386_NUM_CLKS, priv->clks);
++	if (ret)
++		return dev_err_probe(priv->dev, ret,
++				     "failed to get port datapath clocks\n");
++
++	/* The QCA8386 package reset (tlmm gpio24) is driven by the nsscc node
++	 * (qcom,qca8084-nsscc), which owns it exclusively and pulses it in its
++	 * own probe. We must NOT request it here as well - the second
++	 * devm_gpiod_get() would fail with -EBUSY and take this driver down.
++	 */
++
++	priv->regmap = devm_regmap_init(priv->dev, NULL, priv,
++					&qca8386_regmap_config);
++	if (IS_ERR(priv->regmap)) {
++		dev_err(priv->dev, "regmap initialization failed\n");
++		return PTR_ERR(priv->regmap);
++	}
++
++	mutex_init(&priv->reg_mutex);
++	mutex_init(&priv->cpu_clk_lock);
++
++	ret = qca8386_read_switch_id(priv);
++	if (ret)
++		return ret;
++
++	priv->ds = devm_kzalloc(priv->dev, sizeof(*priv->ds), GFP_KERNEL);
++	if (!priv->ds)
++		return -ENOMEM;
++
++	priv->ds->dev = priv->dev;
++	priv->ds->num_ports = QCA8386_NUM_PORTS;
++	priv->ds->priv = priv;
++	priv->ds->ops = &qca8386_switch_ops;
++	priv->ds->phylink_mac_ops = &qca8386_phylink_mac_ops;
++
++	dev_set_drvdata(priv->dev, priv);
++
++	ret = dsa_register_switch(priv->ds);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static void qca8386_sw_remove(struct mdio_device *mdiodev)
++{
++	struct qca8386_priv *priv = dev_get_drvdata(&mdiodev->dev);
++	int i;
++
++	if (!priv)
++		return;
++
++	for (i = 0; i < QCA8386_NUM_PORTS; i++)
++		qca8386_port_set_status(priv, i, 0);
++
++	dsa_unregister_switch(priv->ds);
++}
++
++static void qca8386_sw_shutdown(struct mdio_device *mdiodev)
++{
++	struct qca8386_priv *priv = dev_get_drvdata(&mdiodev->dev);
++
++	if (!priv)
++		return;
++
++	dsa_switch_shutdown(priv->ds);
++
++	dev_set_drvdata(&mdiodev->dev, NULL);
++}
++
++static const struct qca8386_info qca8386 = {
++	.id = QCA8386_ID,
++	.name = "qca8386",
++};
++
++static const struct of_device_id qca8386_of_match[] = {
++	{ .compatible = "qca,qca8386", .data = &qca8386 },
++	{ /* sentinel */ },
++};
++MODULE_DEVICE_TABLE(of, qca8386_of_match);
++
++static struct mdio_driver qca8386_driver = {
++	.probe = qca8386_sw_probe,
++	.remove = qca8386_sw_remove,
++	.shutdown = qca8386_sw_shutdown,
++	.mdiodrv.driver = {
++		.name = "qca8386",
++		.of_match_table = qca8386_of_match,
++	},
++};
++
++mdio_module_driver(qca8386_driver);
++
++MODULE_AUTHOR("Luca C <clubdog123@gmail.com>");
++MODULE_DESCRIPTION("Driver for QCA8386 ethernet switch");
++MODULE_LICENSE("GPL");
+diff --git a/target/linux/qualcommbe/image/ipq53xx.mk b/target/linux/qualcommbe/image/ipq53xx.mk
+index a51b391..395ac6c 100644
+--- a/target/linux/qualcommbe/image/ipq53xx.mk
++++ b/target/linux/qualcommbe/image/ipq53xx.mk
+@@ -106,3 +106,43 @@ define Device/glinet_gl-be9300
+ 		block-mount blockd usbutils kmod-ramoops
+ endef
+ TARGET_DEVICES += glinet_gl-be9300
++
++# I-O DATA WN-7T94XR: 開発中。initramfs（RAM 起動）専用で、NAND 用イメージは作らない。
++define Device/iodata_wn-7t94xr
++	$(call Device/FitImage)
++	DEVICE_VENDOR := I-O DATA
++	DEVICE_MODEL := WN-7T94XR
++	# 純正 FIT は config@mi01.6。RAM 起動時は bootm <addr>#config@mi01.6 で明示する
++	DEVICE_DTS_CONFIG := config@mi01.6
++	SOC := ipq5332
++	SUPPORTED_DEVICES += iodata,wn-7t94xr
++	KERNEL_INITRAMFS := kernel-bin | libdeflate-gzip | fit gzip $$(KDIR)/image-$$(DEVICE_DTS).dtb
++	IMAGES :=
++	# 開発中は fw_setenv を入れない（NAND は DTS で read-only だが二重に防ぐ）
++	DEVICE_PACKAGES := ethtool -uboot-envtools kmod-ath12k ath12k-firmware-ipq5332 \
++		ath12k-firmware-qcn9274 ipq-wifi-iodata_wn-7t94xr kmod-qrtr-smd
++endef
++TARGET_DEVICES += iodata_wn-7t94xr
++
++# I-O DATA WN-7T94XR（NAND 起動用）: OpenWrt を rootfs（A 面, 0x1640000, 52 MiB）の UBI に入れ、
++# 純正 U-Boot の bootipq（UBI の "kernel" ボリュームの FIT を config@mi01.6 で起動）で起動する。
++# factory.ubi は U-Boot から rootfs 範囲へ書く想定（書き込みは人間の承認後のみ）。
++# rootfs_1（純正 B 面）とブート系は DTS で read-only のまま。
++define Device/iodata_wn-7t94xr-nand
++	$(call Device/FitImage)
++	$(call Device/UbiFit)
++	DEVICE_VENDOR := I-O DATA
++	DEVICE_MODEL := WN-7T94XR
++	DEVICE_VARIANT := NAND
++	DEVICE_DTS := ipq5332-wn-7t94xr-nand
++	DEVICE_DTS_CONFIG := config@mi01.6
++	SOC := ipq5332
++	SUPPORTED_DEVICES += iodata,wn-7t94xr
++	BLOCKSIZE := 128k
++	PAGESIZE := 2048
++	IMAGE_SIZE := 52352k
++	# fw_setenv は入れない（APPSBLENV を書かせない）
++	DEVICE_PACKAGES := ethtool -uboot-envtools kmod-ath12k ath12k-firmware-ipq5332 \
++		ath12k-firmware-qcn9274 ipq-wifi-iodata_wn-7t94xr kmod-qrtr-smd
++endef
++TARGET_DEVICES += iodata_wn-7t94xr-nand
+diff --git a/target/linux/qualcommbe/ipq53xx/base-files/etc/board.d/02_network b/target/linux/qualcommbe/ipq53xx/base-files/etc/board.d/02_network
+index a528812..3fbe912 100644
+--- a/target/linux/qualcommbe/ipq53xx/base-files/etc/board.d/02_network
++++ b/target/linux/qualcommbe/ipq53xx/base-files/etc/board.d/02_network
+@@ -30,6 +30,10 @@ ipq53xx_setup_interfaces()
+ 	gl.inet,gl-be9300)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
+ 		;;
++	iodata,wn-7t94xr)
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
++		ucidef_set_country "JP"
++		;;
+ 	*)
+ 		echo "Unsupported hardware. Network interfaces not initialized"
+ 		;;
+diff --git a/target/linux/qualcommbe/ipq53xx/base-files/etc/hotplug.d/firmware/12-ath12k-caldata b/target/linux/qualcommbe/ipq53xx/base-files/etc/hotplug.d/firmware/12-ath12k-caldata
+index eccf34b..6a88548 100644
+--- a/target/linux/qualcommbe/ipq53xx/base-files/etc/hotplug.d/firmware/12-ath12k-caldata
++++ b/target/linux/qualcommbe/ipq53xx/base-files/etc/hotplug.d/firmware/12-ath12k-caldata
+@@ -18,6 +18,10 @@ case "$FIRMWARE" in
+ 		# the ART partition of a live unit
+ 		caldata_extract_mmc "0:ART" 0x1000 0xf800
+ 		;;
++	iodata,wn-7t94xr)
++		# 純正 read_caldata_to_fs.sh（ap-mi01.6）と同じ ART 0x1000。長さは bdwlan.b12 と同じ 0xf800
++		caldata_extract "0:ART" 0x1000 0xf800
++		;;
+ 	esac
+ 	;;
+ "ath12k/QCN9274/hw2.0/cal-pci-0001:01:00.0.bin")
+@@ -30,6 +34,10 @@ case "$FIRMWARE" in
+ 		# against the ART partition dump from a live unit)
+ 		caldata_extract_mmc "0:ART" 0x58800 0x27800
+ 		;;
++	iodata,wn-7t94xr)
++		# 純正は ART 0x58800 を caldata_2.bin に。長さは bdwlan.b1006 と同じ 0x27800（dualmac）
++		caldata_extract "0:ART" 0x58800 0x27800
++		;;
+ 	esac
+ 	;;
+ *)
+diff --git a/target/linux/qualcommbe/ipq53xx/config-default b/target/linux/qualcommbe/ipq53xx/config-default
+index c9712f0..7797d41 100644
+--- a/target/linux/qualcommbe/ipq53xx/config-default
++++ b/target/linux/qualcommbe/ipq53xx/config-default
+@@ -30,12 +30,13 @@ CONFIG_MFD_SPMI_PMIC=y
+ CONFIG_MTD_SPI_NAND=y
+ CONFIG_NET_DEVLINK=y
+ CONFIG_NET_DSA=y
++CONFIG_NET_DSA_QCA8386=y
+ CONFIG_NET_DSA_QCA8K=y
+ CONFIG_NET_DSA_TAG_QCA=y
+ # CONFIG_NVMEM_SPMI_SDAM is not set
+-CONFIG_PHY_QCOM_UNIPHY_PCIE_28LP=y
+ CONFIG_PHYLINK=y
+ CONFIG_PHY_QCOM_M31_USB=y
++CONFIG_PHY_QCOM_UNIPHY_PCIE_28LP=y
+ CONFIG_PINCTRL_IPQ5332=y
+ CONFIG_PINCTRL_QCOM_SPMI_PMIC=y
+ # CONFIG_PM8916_WATCHDOG is not set
+diff --git a/target/linux/qualcommbe/patches-6.18/9001-net-ppe-disable-eee-in-attached-phy.patch b/target/linux/qualcommbe/patches-6.18/9001-net-ppe-disable-eee-in-attached-phy.patch
+new file mode 100644
+index 0000000..58537c6
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/9001-net-ppe-disable-eee-in-attached-phy.patch
+@@ -0,0 +1,43 @@
++From: WN-7T94XR port
++Subject: [PATCH] net: ethernet: qualcomm: ppe: disable EEE in the attached PHY
++
++The PPE MAC driver does not implement LPI. Without LPI operations phylink
++leaves the PHY EEE advertisement untouched, so a PHY whose firmware was
++loaded by Linux (Aquantia AQR113C on the WN-7T94XR WAN) advertises EEE,
++negotiates it with the link partner and received unicast frames are lost.
++
++Provide stub LPI operations with no lpi_capabilities so that phylink
++calls phy_disable_eee() when the PHY is attached.
++
++---
++--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c	2026-12-16 10:19:59.594074685 +0000
+++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c	2026-12-16 10:19:59.596439242 +0000
++@@ -1081,11 +1081,28 @@
++ 	return ppe_port->pcs;
++ }
++ 
+++/* The PPE MAC driver does not implement LPI. Provide stub LPI operations
+++ * with no lpi_capabilities, so that phylink disables EEE advertisement in
+++ * the attached PHY (phy_disable_eee()) instead of leaving whatever the PHY
+++ * firmware defaults to. With EEE negotiated, frames are lost on RX.
+++ */
+++static void ppe_port_mac_disable_tx_lpi(struct phylink_config *config)
+++{
+++}
+++
+++static int ppe_port_mac_enable_tx_lpi(struct phylink_config *config,
+++				      u32 timer, bool tx_clk_stop)
+++{
+++	return -EOPNOTSUPP;
+++}
+++
++ static const struct phylink_mac_ops ppe_phylink_ops = {
++ 	.mac_config = ppe_port_mac_config,
++ 	.mac_link_up = ppe_port_mac_link_up,
++ 	.mac_link_down = ppe_port_mac_link_down,
++ 	.mac_select_pcs = ppe_port_mac_select_pcs,
+++	.mac_disable_tx_lpi = ppe_port_mac_disable_tx_lpi,
+++	.mac_enable_tx_lpi = ppe_port_mac_enable_tx_lpi,
++ };
++ 
++ static const phy_interface_t mac_interfaces[] = {
+diff --git a/target/linux/qualcommbe/patches-6.18/9010-net-dsa-qca-add-qca8386-driver.patch b/target/linux/qualcommbe/patches-6.18/9010-net-dsa-qca-add-qca8386-driver.patch
+new file mode 100644
+index 0000000..978b1be
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/9010-net-dsa-qca-add-qca8386-driver.patch
+@@ -0,0 +1,34 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Luca C <clubdog123@gmail.com>
++Date: Tue, 14 Oct 2026 12:00:00 +0100
++Subject: [PATCH] net: dsa: qca: add qca8386 driver
++
++The QCA8386 (Manhattan) is the switch fabric in front of the four QCA8084
++EPHYs on IPQ5018 boards such as the Linksys SPNMX57. It has no DSA driver
++in mainline; qca8k covers the QCA8327/QCA8337 only.
++
++Add the Kconfig symbol and Makefile entry for a qca8386 DSA driver forked
++from qca8k. The driver itself is supplied via target files/.
++
++Signed-off-by: Luca C <clubdog123@gmail.com>
++---
++--- a/drivers/net/dsa/qca/Kconfig
++@@ -24,3 +24,12 @@ config NET_DSA_QCA8K_LEDS_SUPPORT
++ 	help
++ 	  This enabled support for LEDs present on the Qualcomm Atheros
++ 	  QCA8K Ethernet switch chips.
+++
+++config NET_DSA_QCA8386
+++	tristate "Qualcomm QCA8386 (Manhattan) Ethernet switch support"
+++	depends on NET_DSA
+++	select NET_DSA_TAG_QCA
+++	select REGMAP
+++	help
+++	  This enables support for the Qualcomm QCA8386 ("Manhattan"/MHT)
+++	  Ethernet switch, as found on the Linksys SPNMX57 (IPQ5018).
++--- a/drivers/net/dsa/qca/Makefile
++@@ -5,3 +5,4 @@ qca8k-y 			+= qca8k-common.o qca8k-8xxx.
++ ifdef CONFIG_NET_DSA_QCA8K_LEDS_SUPPORT
++ qca8k-y				+= qca8k-leds.o
++ endif
+++obj-$(CONFIG_NET_DSA_QCA8386)	+= qca8386.o
+diff --git a/target/linux/qualcommbe/patches-6.18/9011-net-phy-qca808x-bring-up-UNIPHY1-SerDes-in-switch-mode.patch b/target/linux/qualcommbe/patches-6.18/9011-net-phy-qca808x-bring-up-UNIPHY1-SerDes-in-switch-mode.patch
+new file mode 100644
+index 0000000..619a7f4
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/9011-net-phy-qca808x-bring-up-UNIPHY1-SerDes-in-switch-mode.patch
+@@ -0,0 +1,192 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Luca C <clubdog123@gmail.com>
++Date: Tue, 14 Oct 2026 12:00:00 +0100
++Subject: [PATCH] net: phy: qca808x: bring up UNIPHY1 SerDes in switch mode
++
++In switch mode the QCA8084 package drives its CPU-facing uplink through
++UNIPHY1 as SGMII+ at 2.5G. The existing package init covers the PHY and
++QXGMII modes only, so the SerDes is never calibrated or taken out of reset
++and no traffic crosses the SoC-to-switch link.
++
++Bring UNIPHY1 up for switch mode: calibrate, release the XPCS reset and
++run the function reset the vendor sequence requires.
++
++Signed-off-by: Luca C <clubdog123@gmail.com>
++---
++--- a/drivers/net/phy/qcom/qca8084_serdes.h
++@@ -9,12 +9,15 @@
++ #define _QCA8084_SERDES_H_
++ 
++ #include <linux/mdio.h>
+++#include <linux/phy.h>
++ #include <linux/of.h>
++ 
++ struct mdio_device *qca8084_package_pcs_probe(struct device_node *pcs_np);
++ struct mdio_device *qca8084_package_xpcs_probe(struct device_node *xpcs_np);
++ void qca8084_package_xpcs_and_pcs_remove(struct mdio_device *xpcs_mdiodev,
++ 					 struct mdio_device *pcs_mdiodev);
+++int qca8084_sgmii_set_mode(struct mdio_device *pcs_mdiodev,
+++			   phy_interface_t interface);
++ int qca8084_qxgmii_set_mode(struct mdio_device *xpcs_mdiodev,
++ 			    struct mdio_device *pcs_mdiodev);
++ void qca8084_qxgmii_set_speed(struct mdio_device *xpcs_mdiodev,
++--- a/drivers/net/phy/qcom/qca8084_serdes.c
++@@ -48,6 +48,13 @@
++ #define MODE_CONTROL_SGMII_PHY			1
++ #define MODE_CONTROL_SGMII_MAC			2
++ 
+++/* Channel 0 config: force speed / adapt reset (vendor MHT_UNIPHY_MMD1_CHANNEL0_CFG) */
+++#define CHANNEL0_CFG				0x120
+++#define CH0_FORCE_SPEED_MASK			GENMASK(3, 1)
+++#define CH0_FORCE_ENABLE			BIT(3)
+++#define CH0_FORCE_SPEED_1G			BIT(2)
+++#define CH0_ADPT_RESET				BIT(11)
+++
++ #define QP_USXG_OPTION1				0x180
++ #define QP_USXG_OPTION1_DATAPASS		BIT(0)
++ #define QP_USXG_OPTION1_DATAPASS_SGMII		0
++@@ -617,6 +624,105 @@ static int qca8084_xpcs_clock_parent_set
++ 	return 0;
++ }
++ 
+++/* Defined further down; needed by qca8084_sgmii_set_mode() below. */
+++static int qca8084_pcs_ipg_tune_reset(struct mdio_device *mdio_dev,
+++				      int reset_function);
+++
+++/* Bring up PCS1 (UNIPHY1) for SGMII/SGMII+ towards the switch MAC.
+++ *
+++ * Previously only qca8084_qxgmii_set_mode() ever touched UNIPHY1, and it is
+++ * gated on 10G-QXGMII. In switch mode (package-mode 1) nothing enabled
+++ * SRDS1_SYS, deasserted the PCS reset or ran calibration: PCS1 stayed in reset,
+++ * its PLL never locked, so UNIPHY1_TX312P5M did not physically exist and the
+++ * later re-parent of nss_cc_switch_core_clk_src onto it could not complete (the
+++ * RCG CMD_UPDATE poll times out against a dead source, and the error is
+++ * discarded by clk_change_rate(), so it fails silently).
+++ *
+++ * Mirrors the vendor ordering in qca_mht_hw_init(): interface/SerDes init runs
+++ * before the GCC clock init.
+++ */
+++int qca8084_sgmii_set_mode(struct mdio_device *pcs_mdiodev,
+++			   phy_interface_t interface)
+++{
+++	struct qca8084_pcs_data *pcs_data = mdiodev_get_drvdata(pcs_mdiodev);
+++	int ret;
+++
+++	ret = clk_prepare_enable(pcs_data->clks[PCS_CLK]);
+++	if (ret)
+++		return ret;
+++
+++	ret = reset_control_deassert(pcs_data->rstc);
+++	if (ret)
+++		goto err_clk;
+++
+++	/* IPG tunning selection for RX, TX and XGMII of all channels. */
+++	ret = mdiodev_c45_modify(pcs_mdiodev, MDIO_MMD_PMAPMD,
+++				 BYPASS_TUNNING_IPG, BYPASS_TUNNING_IPG_MASK, 0);
+++	if (ret)
+++		goto err_reset;
+++
+++	/* PLL IBSEL, MODE_CONTROL select (SGMII+) and datapass = SGMII. */
+++	ret = qca8084_pcs_set_interface_mode(pcs_mdiodev, interface);
+++	if (ret)
+++		goto err_reset;
+++
+++	/* The switch is the MAC side of this link. set_interface_mode() only
+++	 * writes MODE_CONTROL_SEL_MASK and leaves this subfield alone.
+++	 */
+++	ret = mdiodev_c45_modify(pcs_mdiodev, MDIO_MMD_PMAPMD, MODE_CONTROL,
+++				 MODE_CONTROL_SGMII_SEL_MASK,
+++				 FIELD_PREP(MODE_CONTROL_SGMII_SEL_MASK,
+++					    MODE_CONTROL_SGMII_MAC));
+++	if (ret)
+++		goto err_reset;
+++
+++	/* The CPU port is a fixed link: force channel 0, no in-band AN. The
+++	 * vendor uses FORCE_SPEED_1G for both 1G and 2.5G - SGMII+ scales the
+++	 * symbol rate.
+++	 */
+++	ret = mdiodev_c45_modify(pcs_mdiodev, MDIO_MMD_PMAPMD, CHANNEL0_CFG,
+++				 CH0_FORCE_SPEED_MASK,
+++				 CH0_FORCE_ENABLE | CH0_FORCE_SPEED_1G);
+++	if (ret)
+++		goto err_reset;
+++
+++	/* Analog soft reset/release + calibration: only after this does UNIPHY1
+++	 * actually produce TX312P5M / RX312P5M.
+++	 */
+++	ret = qca8084_do_calibration(pcs_mdiodev);
+++	if (ret) {
+++		dev_err(&pcs_mdiodev->dev, "PCS calibration timeout!\n");
+++		goto err_reset;
+++	}
+++
+++	/* Channel 0 adapt reset, then the SGMII function reset. */
+++	ret = mdiodev_c45_modify(pcs_mdiodev, MDIO_MMD_PMAPMD, CHANNEL0_CFG,
+++				 CH0_ADPT_RESET, 0);
+++	if (ret)
+++		goto err_reset;
+++
+++	usleep_range(1000, 1100);
+++
+++	ret = mdiodev_c45_modify(pcs_mdiodev, MDIO_MMD_PMAPMD, CHANNEL0_CFG,
+++				 CH0_ADPT_RESET, CH0_ADPT_RESET);
+++	if (ret)
+++		goto err_reset;
+++
+++	ret = qca8084_pcs_ipg_tune_reset(pcs_mdiodev, QP_USXG_SGMII_FUNC_RESET);
+++	if (ret)
+++		goto err_reset;
+++
+++	return 0;
+++
+++err_reset:
+++	reset_control_assert(pcs_data->rstc);
+++err_clk:
+++	clk_disable_unprepare(pcs_data->clks[PCS_CLK]);
+++
+++	return ret;
+++}
+++EXPORT_SYMBOL_GPL(qca8084_sgmii_set_mode);
+++
++ int qca8084_qxgmii_set_mode(struct mdio_device *xpcs_mdiodev,
++ 			    struct mdio_device *pcs_mdiodev)
++ {
++--- a/drivers/net/phy/qcom/qca808x.c
++@@ -947,12 +947,33 @@ static int qca8084_phy_package_config_in
++ 
++ 	usleep_range(10000, 11000);
++ 
++-	/* Configure PCS working on 10G-QXGMII mode */
++-	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
++-		ret = qca8084_qxgmii_set_mode(shared_priv->mdiodev[1],
++-					      shared_priv->mdiodev[0]);
+++	/* Bring up PCS1/UNIPHY1 for the configured package mode. This MUST happen
+++	 * before qca8084_package_clock_init() below, because switch_core and ahb
+++	 * get re-parented onto UNIPHY1_TX312P5M and an RCG cannot complete a
+++	 * source switch while that source is still dead. Vendor does the same:
+++	 * qca_mht_interface_mode_init() precedes ssdk_mht_gcc_clock_init().
+++	 */
+++	switch (shared_priv->package_mode) {
+++	case QCA808X_PCS1_SGMII_MAC_PCS0_SGMII_MAC:
+++	case QCA808X_PCS1_SGMII_MAC_PCS0_SGMII_PHY:
+++		/* Switch mode: PCS1 runs SGMII+ towards the switch MAC0. There
+++		 * is no xpcs node in this mode, so mdiodev[1] is NULL - do not
+++		 * touch it here.
+++		 */
+++		ret = qca8084_sgmii_set_mode(shared_priv->mdiodev[0],
+++					     PHY_INTERFACE_MODE_2500BASEX);
++ 		if (ret)
++ 			return ret;
+++		break;
+++	default:
+++		/* Configure PCS working on 10G-QXGMII mode */
+++		if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII) {
+++			ret = qca8084_qxgmii_set_mode(shared_priv->mdiodev[1],
+++						      shared_priv->mdiodev[0]);
+++			if (ret)
+++				return ret;
+++		}
+++		break;
++ 	}
++ 
++ 	/* Initialize the PHY package clock and reset, which is the
+diff --git a/target/linux/qualcommbe/patches-6.18/9012-net-phy-qca808x-configure-switch-core-memories-in-switch-mode.patch b/target/linux/qualcommbe/patches-6.18/9012-net-phy-qca808x-configure-switch-core-memories-in-switch-mode.patch
+new file mode 100644
+index 0000000..52ce29d
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/9012-net-phy-qca808x-configure-switch-core-memories-in-switch-mode.patch
+@@ -0,0 +1,57 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Luca C <clubdog123@gmail.com>
++Date: Tue, 14 Oct 2026 12:00:00 +0100
++Subject: [PATCH] net: phy: qca808x: configure switch core memories in switch mode
++
++In switch mode the QCA8386 switch-core memories must be handed over
++explicitly, and the vendor requires it before UNIPHY1 is initialised.
++Without it the switch core answers its hard-wired ID register but every
++SRAM-backed register reads zero and writes are dropped.
++
++Program MEM_CTRL/MEM_ACC for switch mode ahead of the uniphy bring-up.
++
++Signed-off-by: Luca C <clubdog123@gmail.com>
++---
++--- a/drivers/net/phy/qcom/qca808x.c
++@@ -154,6 +154,16 @@
++ #define QCA8084_WORK_MODE_SWITCH		BIT(4)
++ #define QCA8084_WORK_MODE_SWITCH_PORT4_SGMII	BIT(5)
++ 
+++/* Switch-core memory configuration. In switch mode the core's memories have to
+++ * be handed over explicitly before UNIPHY1 comes up; until then every
+++ * SRAM-backed switch register reads back 0 and writes are dropped.
+++ */
+++#define QCA8084_MEM_CTRL_CFG			0xc90f044
+++#define QCA8084_MEM_CTRL_DVS_MASK		GENMASK(9, 4)
+++#define QCA8084_MEM_CTRL_DVS_SWITCH		BIT(5)
+++#define QCA8084_MEM_ACC_CFG			0xc90f048
+++#define QCA8084_MEM_ACC_SWITCH			0x000c0c0c
+++
++ MODULE_DESCRIPTION("Qualcomm Atheros QCA808X PHY driver");
++ MODULE_AUTHOR("Matus Ujhelyi, Luo Jie");
++ MODULE_LICENSE("GPL");
++@@ -956,6 +966,24 @@ static int qca8084_phy_package_config_in
++ 	switch (shared_priv->package_mode) {
++ 	case QCA808X_PCS1_SGMII_MAC_PCS0_SGMII_MAC:
++ 	case QCA808X_PCS1_SGMII_MAC_PCS0_SGMII_PHY:
+++		/* Hand the switch core its memories BEFORE UNIPHY1 is brought
+++		 * up - the vendor SSDK has the same ordering requirement in
+++		 * qca_mht_mem_ctrl_set(). Skipping this leaves the whole switch
+++		 * core reading back zeros: the hard-wired ID register answers,
+++		 * but PORT_STATUS/GLOBAL_FW_CTRL/PORT_LOOKUP never do, so no
+++		 * frame can be forwarded.
+++		 */
+++		ret = qca8084_mii_modify(phydev, QCA8084_MEM_CTRL_CFG,
+++					 QCA8084_MEM_CTRL_DVS_MASK,
+++					 QCA8084_MEM_CTRL_DVS_SWITCH);
+++		if (ret)
+++			return ret;
+++
+++		ret = qca8084_mii_modify(phydev, QCA8084_MEM_ACC_CFG,
+++					 U32_MAX, QCA8084_MEM_ACC_SWITCH);
+++		if (ret)
+++			return ret;
+++
++ 		/* Switch mode: PCS1 runs SGMII+ towards the switch MAC0. There
++ 		 * is no xpcs node in this mode, so mdiodev[1] is NULL - do not
++ 		 * touch it here.
+diff --git a/target/linux/qualcommbe/patches-6.18/9013-clk-qcom-nsscc-qca8k-ignore-unused.patch b/target/linux/qualcommbe/patches-6.18/9013-clk-qcom-nsscc-qca8k-ignore-unused.patch
+new file mode 100644
+index 0000000..4bb98d1
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/9013-clk-qcom-nsscc-qca8k-ignore-unused.patch
+@@ -0,0 +1,834 @@
++From: WN-7T94XR port
++Subject: [PATCH] clk: qcom: nsscc-qca8k: keep clocks across clk_disable_unused
++
++The QCA8386 DSA driver claims its clocks only after its conduit (the PPE,
++built as a module) exists, i.e. after clk_disable_unused(). Gating the
++unclaimed nsscc clocks then breaks switch register access (ID reads 0xbe).
++Mark every clock of this controller CLK_IGNORE_UNUSED.
++---
++--- a/drivers/clk/qcom/nsscc-qca8k.c	2026-12-16 17:15:33.185986926 +0000
+++++ b/drivers/clk/qcom/nsscc-qca8k.c	2026-12-16 17:15:33.189866343 +0000
++@@ -76,6 +76,7 @@
++ 		.parent_data = nss_cc_uniphy1_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_data),
++ 		.ops = &clk_rcg2_mux_closest_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -91,7 +92,7 @@
++ 				&nss_cc_switch_core_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -109,7 +110,7 @@
++ 				&nss_cc_switch_core_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -133,7 +134,7 @@
++ 		.name = "nss_cc_mac0_tx_clk_src",
++ 		.parent_data = nss_cc_uniphy1_tx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx_data),
++-		.flags = CLK_SET_RATE_PARENT,
+++		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 		.ops = &clk_rcg2_mux_closest_ops,
++ 	},
++ };
++@@ -149,7 +150,7 @@
++ 				&nss_cc_mac0_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -167,7 +168,7 @@
++ 				&nss_cc_mac0_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -185,7 +186,7 @@
++ 				&nss_cc_mac0_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -211,7 +212,7 @@
++ 		.name = "nss_cc_mac0_rx_clk_src",
++ 		.parent_data = nss_cc_uniphy1_rx_tx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx_data),
++-		.flags = CLK_SET_RATE_PARENT,
+++		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 		.ops = &clk_rcg2_mux_closest_ops,
++ 	},
++ };
++@@ -227,7 +228,7 @@
++ 				&nss_cc_mac0_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -245,7 +246,7 @@
++ 				&nss_cc_mac0_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -263,7 +264,7 @@
++ 				&nss_cc_mac0_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -314,6 +315,7 @@
++ 		.parent_data = nss_cc_uniphy1_rx_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx312p5m_data),
++ 		.ops = &clk_rcg2_fm_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -328,7 +330,7 @@
++ 				&nss_cc_mac1_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -345,7 +347,7 @@
++ 				&nss_cc_mac1_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -363,7 +365,7 @@
++ 				&nss_cc_mac1_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -381,7 +383,7 @@
++ 				&nss_cc_mac1_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -399,7 +401,7 @@
++ 				&nss_cc_mac1_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -417,7 +419,7 @@
++ 				&nss_cc_mac1_srds1_ch0_xgmii_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -451,6 +453,7 @@
++ 		.parent_data = nss_cc_uniphy1_tx312p5m_prx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_prx_data),
++ 		.ops = &clk_rcg2_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -465,7 +468,7 @@
++ 				&nss_cc_mac1_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -482,7 +485,7 @@
++ 				&nss_cc_mac1_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -500,7 +503,7 @@
++ 				&nss_cc_mac1_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -518,7 +521,7 @@
++ 				&nss_cc_mac1_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -536,7 +539,7 @@
++ 				&nss_cc_mac1_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -554,7 +557,7 @@
++ 				&nss_cc_mac1_srds1_ch0_xgmii_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -570,6 +573,7 @@
++ 		.parent_data = nss_cc_uniphy1_rx_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx312p5m_data),
++ 		.ops = &clk_rcg2_fm_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -584,7 +588,7 @@
++ 				&nss_cc_mac2_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -601,7 +605,7 @@
++ 				&nss_cc_mac2_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -619,7 +623,7 @@
++ 				&nss_cc_mac2_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -637,7 +641,7 @@
++ 				&nss_cc_mac2_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -655,7 +659,7 @@
++ 				&nss_cc_mac2_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -673,7 +677,7 @@
++ 				&nss_cc_mac2_srds1_ch1_xgmii_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -689,6 +693,7 @@
++ 		.parent_data = nss_cc_uniphy1_tx312p5m_prx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_prx_data),
++ 		.ops = &clk_rcg2_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -703,7 +708,7 @@
++ 				&nss_cc_mac2_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -720,7 +725,7 @@
++ 				&nss_cc_mac2_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -738,7 +743,7 @@
++ 				&nss_cc_mac2_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -756,7 +761,7 @@
++ 				&nss_cc_mac2_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -774,7 +779,7 @@
++ 				&nss_cc_mac2_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -792,7 +797,7 @@
++ 				&nss_cc_mac2_srds1_ch1_xgmii_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -808,6 +813,7 @@
++ 		.parent_data = nss_cc_uniphy1_rx_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_rx_tx312p5m_data),
++ 		.ops = &clk_rcg2_fm_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -822,7 +828,7 @@
++ 				&nss_cc_mac3_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -839,7 +845,7 @@
++ 				&nss_cc_mac3_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -857,7 +863,7 @@
++ 				&nss_cc_mac3_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -875,7 +881,7 @@
++ 				&nss_cc_mac3_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -893,7 +899,7 @@
++ 				&nss_cc_mac3_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -911,7 +917,7 @@
++ 				&nss_cc_mac3_srds1_ch2_xgmii_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -927,6 +933,7 @@
++ 		.parent_data = nss_cc_uniphy1_tx312p5m_prx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_prx_data),
++ 		.ops = &clk_rcg2_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -941,7 +948,7 @@
++ 				&nss_cc_mac3_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -958,7 +965,7 @@
++ 				&nss_cc_mac3_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -976,7 +983,7 @@
++ 				&nss_cc_mac3_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -994,7 +1001,7 @@
++ 				&nss_cc_mac3_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1012,7 +1019,7 @@
++ 				&nss_cc_mac3_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1030,7 +1037,7 @@
++ 				&nss_cc_mac3_srds1_ch2_xgmii_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1088,6 +1095,7 @@
++ 		.parent_data = nss_cc_uniphy0_rx_uniphy1_rx_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy0_rx_uniphy1_rx_tx312p5m_data),
++ 		.ops = &clk_rcg2_fm_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -1102,7 +1110,7 @@
++ 				&nss_cc_mac4_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -1119,7 +1127,7 @@
++ 				&nss_cc_mac4_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -1137,7 +1145,7 @@
++ 				&nss_cc_mac4_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1155,7 +1163,7 @@
++ 				&nss_cc_mac4_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1173,7 +1181,7 @@
++ 				&nss_cc_mac4_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1191,7 +1199,7 @@
++ 				&nss_cc_mac4_srds1_ch3_xgmii_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1244,6 +1252,7 @@
++ 		.parent_data = nss_cc_uniphy0_tx_uniphy1_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy0_tx_uniphy1_tx312p5m_data),
++ 		.ops = &clk_rcg2_fm_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -1258,7 +1267,7 @@
++ 				&nss_cc_mac4_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -1275,7 +1284,7 @@
++ 				&nss_cc_mac4_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -1293,7 +1302,7 @@
++ 				&nss_cc_mac4_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1311,7 +1320,7 @@
++ 				&nss_cc_mac4_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1329,7 +1338,7 @@
++ 				&nss_cc_mac4_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1347,7 +1356,7 @@
++ 				&nss_cc_mac4_srds1_ch3_xgmii_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1371,7 +1380,7 @@
++ 		.name = "nss_cc_mac5_tx_clk_src",
++ 		.parent_data = nss_cc_uniphy0_tx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy0_tx_data),
++-		.flags = CLK_SET_RATE_PARENT,
+++		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 		.ops = &clk_rcg2_mux_closest_ops,
++ 	},
++ };
++@@ -1387,7 +1396,7 @@
++ 				&nss_cc_mac5_tx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -1405,7 +1414,7 @@
++ 				&nss_cc_mac5_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1431,7 +1440,7 @@
++ 		.name = "nss_cc_mac5_rx_clk_src",
++ 		.parent_data = nss_cc_uniphy0_rx_tx_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy0_rx_tx_data),
++-		.flags = CLK_SET_RATE_PARENT,
+++		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 		.ops = &clk_rcg2_mux_closest_ops,
++ 	},
++ };
++@@ -1447,7 +1456,7 @@
++ 				&nss_cc_mac5_rx_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_div_ops,
++ 		},
++ 	},
++@@ -1465,7 +1474,7 @@
++ 				&nss_cc_mac5_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1489,7 +1498,7 @@
++ 				&nss_cc_mac5_tx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 2,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_mux_closest_ops,
++ 		},
++ 	},
++@@ -1507,7 +1516,7 @@
++ 				&nss_cc_mac5_tx_srds0_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1531,7 +1540,7 @@
++ 				&nss_cc_mac5_rx_div_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 2,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_regmap_mux_closest_ops,
++ 		},
++ 	},
++@@ -1549,7 +1558,7 @@
++ 				&nss_cc_mac5_rx_srds0_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1576,6 +1585,7 @@
++ 		.parent_data = nss_cc_uniphy1_tx312p5m_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_uniphy1_tx312p5m_data),
++ 		.ops = &clk_rcg2_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -1591,7 +1601,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1609,7 +1619,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1627,7 +1637,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1645,7 +1655,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1663,7 +1673,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1681,7 +1691,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1699,7 +1709,7 @@
++ 				&nss_cc_ahb_clk_src.clkr.hw,
++ 			},
++ 			.num_parents = 1,
++-			.flags = CLK_SET_RATE_PARENT,
+++			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++ 			.ops = &clk_branch2_prepare_ops,
++ 		},
++ 	},
++@@ -1728,6 +1738,7 @@
++ 		.parent_data = nss_cc_xo_data,
++ 		.num_parents = ARRAY_SIZE(nss_cc_xo_data),
++ 		.ops = &clk_rcg2_ops,
+++		.flags = CLK_IGNORE_UNUSED,
++ 	},
++ };
++ 
++@@ -1744,6 +1755,7 @@
++ 			},
++ 			.num_parents = 1,
++ 			.ops = &clk_branch2_prepare_ops,
+++			.flags = CLK_IGNORE_UNUSED,
++ 		},
++ 	},
++ };
++@@ -1761,6 +1773,7 @@
++ 			},
++ 			.num_parents = 1,
++ 			.ops = &clk_branch2_prepare_ops,
+++			.flags = CLK_IGNORE_UNUSED,
++ 		},
++ 	},
++ };
++@@ -1778,6 +1791,7 @@
++ 			},
++ 			.num_parents = 1,
++ 			.ops = &clk_branch2_prepare_ops,
+++			.flags = CLK_IGNORE_UNUSED,
++ 		},
++ 	},
++ };
++@@ -1795,6 +1809,7 @@
++ 			},
++ 			.num_parents = 1,
++ 			.ops = &clk_branch2_prepare_ops,
+++			.flags = CLK_IGNORE_UNUSED,
++ 		},
++ 	},
++ };
++@@ -1812,6 +1827,7 @@
++ 			},
++ 			.num_parents = 1,
++ 			.ops = &clk_branch2_prepare_ops,
+++			.flags = CLK_IGNORE_UNUSED,
++ 		},
++ 	},
++ };
++@@ -1829,6 +1845,7 @@
++ 			},
++ 			.num_parents = 1,
++ 			.ops = &clk_branch2_prepare_ops,
+++			.flags = CLK_IGNORE_UNUSED,
++ 		},
++ 	},
++ };
++@@ -2185,6 +2202,12 @@
++ 	return 0;
++ }
++ 
+++/*
+++ * WN-7T94XR: every clock here is CLK_IGNORE_UNUSED. The QCA8386 DSA driver only
+++ * claims its clocks once its conduit (the PPE, a module) exists, i.e. after
+++ * clk_disable_unused(), which otherwise gates clocks the switch core needs
+++ * for register access (the switch ID then reads back as 0xbe).
+++ */
++ static int nss_cc_qca8k_probe(struct mdio_device *mdiodev)
++ {
++ 	struct regmap *regmap;
+
+diff --git a/target/linux/qualcommbe/ipq53xx/base-files/etc/uci-defaults/90-reset-foreign-overlay b/target/linux/qualcommbe/ipq53xx/base-files/etc/uci-defaults/90-reset-foreign-overlay
+new file mode 100755
+index 0000000..c131756
+--- /dev/null
++++ b/target/linux/qualcommbe/ipq53xx/base-files/etc/uci-defaults/90-reset-foreign-overlay
+@@ -0,0 +1,26 @@
++#!/bin/sh
++# WN-7T94XR: 無UART方式A(純正Web UIでfactory .ubi投入)で入れた直後、
++# データ領域(overlay=rootfs_data)が初期化されず純正ファームの設定が残ることがある。
++# その痕跡を検出したら firstboot で overlay を初期化し、OpenWrt本来の設定(board.d)を
++# 再生成させる。クリーンな構成では何もしない(=次のクリーン起動で本スクリプト自身も消える)。
++#
++# 本target(qualcommbe/ipq53xx)の他機種で ports=eth1 等を誤検出しないよう、
++# 対象を WN-7T94XR に限定する。
++. /lib/functions.sh
++
++[ "$(board_name)" = "iodata,wn-7t94xr" ] || exit 0
++
++foreign=0
++# 純正独自: backlan セクション
++uci -q get network.backlan >/dev/null 2>&1 && foreign=1
++# 純正独自: system の op_mode
++grep -qs "op_mode" /etc/config/system 2>/dev/null && foreign=1
++# 誤ブリッジ: br-lan が存在しない eth1 を束ねている
++uci -q show network 2>/dev/null | grep -qE "ports=('|\")?eth1" && foreign=1
++
++if [ "$foreign" = 1 ]; then
++	logger -t reset-foreign-overlay "stock leftover config detected in overlay -> firstboot reset"
++	firstboot -y
++	reboot
++fi
++exit 0

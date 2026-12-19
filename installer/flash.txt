@@ -1,0 +1,13 @@
+echo '== OpenWrt WN-7T94XR recovery installer =='
+if test -n "$machid"; then
+  if test "$machid" = "8060000"; then
+    echo 'machid: mi01.6 OK'
+  else
+    echo 'machid mismatch - aborting to protect the device'; exit 1
+  fi
+fi
+flashinit nand || exit 1
+echo 'Writing OpenWrt rootfs (UBI) to A-side rootfs ...'
+xtract_n_flash $imgaddr ubi rootfs || exit 1
+echo 'Done. Power-cycle to boot OpenWrt.'
+exit 0

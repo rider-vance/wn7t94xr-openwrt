@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+
+# Downloaded vendor firmware (fetched by scripts/build-bdf.py)
+*.img.orig
+wn-7t94xr_*.img
+firmware/
+dl/
+
+# Generated vendor board files (built locally, not redistributed)
+board-iodata_wn-7t94xr.*
+board-2.bin
+
+# Build trees / outputs
+build/
+bin/
+tmp/
+*.ubi
+*.itb
+*.sysupgrade.bin
+
+# Editor / OS cruft
+*.swp
+.DS_Store
