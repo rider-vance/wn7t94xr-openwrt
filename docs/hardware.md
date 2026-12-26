@@ -36,7 +36,7 @@ Two PPE ports, each on a UNIPHY SerDes:
   see the main README and `scripts/build-bdf.py`.
 
 ## GPIO / misc
-- GPIO 35: WPS button (active low) — also the U-Boot recovery trigger.
+- GPIO 35: WPS button (active low).
 - GPIO 33: Aquantia PHY reset.
 - No RTC: the clock starts at 1970 until NTP sync.
 

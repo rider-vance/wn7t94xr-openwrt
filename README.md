@@ -4,9 +4,10 @@
 experimental project and is **not affiliated with or endorsed by I-O DATA**.
 
 > ⚠️ **Experimental. Use at your own risk.** Flashing the wrong image or
-> interrupting a write can brick the device. A wireless recovery path exists
-> (see [Recovery](#recovery)), but there is **no warranty of any kind**. Make
-> and verify your own backups before you start.
+> interrupting a write can brick the device. **There is no verified cable-free way
+> back to the stock firmware** (see [Recovery](#recovery)); plan on needing a
+> serial adapter. **No warranty of any kind.** Make and verify your own backups
+> before you start.
 
 日本語の説明は [下の「日本語」節](#日本語) にあります。
 
@@ -25,14 +26,15 @@ Verified on real hardware (one unit):
 | Wi-Fi 2.4 / 5 / 6 GHz (Wi-Fi 7 / EHT) | ✅ working |
 | MLO (Multi-Link Operation, 3 links) | ✅ working (tested with an iPhone) |
 | Aquantia PHY firmware | ✅ reloaded by Linux from the on-flash blob (no U-Boot dependency) |
-| Install method A (stock Web UI, wireless, no cables) | ✅ verified end-to-end on real hardware |
+| Install method A (stock Web UI, no UART) | ✅ verified end-to-end with a build that included the Wi-Fi board data; ⚠️ the exact prebuilt image published here (same target, board data removed) has **not** been booted on hardware |
+| `sysupgrade` | ⚠️ not supported by the prebuilt image; added in `patches/0003`, not yet tested on hardware |
+| U-Boot recovery mode (method B) | ❌ not working in our tests — do not rely on it |
 
 > **About Wi-Fi in the prebuilt installer:** Wi-Fi (2.4/5/6 GHz, Wi-Fi 7, MLO)
 > is fully working, but it needs a `board-2.bin` (board data) that is derived
 > from the vendor firmware and is **not redistributable**. The prebuilt
-> `installer/` image therefore ships **without** it — LAN, WAN and the router
-> itself work out of the box, and Wi-Fi stays off until you add your own
-> `board-2.bin`. A **self-built** image (see [Building](#building)) generates it
+> `installer/` image therefore ships **without** it — LAN and WAN are expected to
+> work, and Wi-Fi is not expected to work until you add your own board data. A **self-built** image (see [Building](#building)) generates it
 > locally and has Wi-Fi enabled. See [Enabling Wi-Fi](#enabling-wi-fi).
 
 Known issues / caveats:
@@ -103,8 +105,9 @@ rootfs, and the payload's MD5. Upload it on the stock **firmware update** page.
 
 The stock updater checks only the manufacturer/product name in the header and
 the payload MD5 — **no signature** — and writes the image to the **inactive A/B
-slot**, then flips BOOTCONFIG. Because the previously-running system stays in the
-other slot, a failed attempt is recoverable.
+slot**, then flips BOOTCONFIG. The stock system stays intact in the other slot,
+but OpenWrt cannot switch back to it by itself (BOOTCONFIG is read-only there);
+see [Recovery](#recovery).
 
 > **First boot runs `firstboot` automatically.** The stock Web UI writes only the
 > rootfs; it does **not** wipe the data partition, so the stock firmware's old
@@ -114,22 +117,23 @@ other slot, a failed attempt is recoverable.
 > own correct config. Expect one extra reboot the first time; it is silent and
 > automatic. On a clean install the script does nothing. See `installer/README.md`.
 
-### Method B — U-Boot recovery mode (wireless, no cables)
+### Method B — U-Boot recovery mode — *not working in our tests*
 
-The bootloader has a built-in recovery web server. Hold the **WPS button while
-powering on**; U-Boot prints `Join recovery mode.` and serves HTTP at
-**192.168.10.10** (set your PC to 192.168.10.1/24). Upload a script-FIT and
-U-Boot `source`s its embedded flash script. This is also the **unbrick** path
-(to return to stock, upload I-O DATA's official firmware this way). The recipe
-for a method-B script-FIT (`recovery.its` + `flash.txt`) is under `installer/`;
-build it against your own OpenWrt UBI. No prebuilt method-B binary is shipped
-(it would embed the non-redistributable board data).
+The vendor U-Boot contains a recovery web server (192.168.10.10). On our unit:
+
+- holding **WPS while powering on did not enter it** (it booted normally);
+- starting it by hand (`httpd` at the serial U-Boot prompt) brought the server
+  up, but we never managed to connect to it or upload anything.
+
+So it is **neither a verified install path nor a verified unbrick path**. The
+script-FIT recipe (`recovery.its` + `flash.txt`) is kept under `installer/` for
+anyone who wants to investigate.
 
 ### Method C — serial + TFTP (developers)
 
 With a 3.3 V USB-UART on the console header (115200 8N1), interrupt U-Boot and
-`tftpboot` the initramfs image, then install from the running OpenWrt with
-`sysupgrade`. See `docs/serial-install.md`.
+`tftpboot` the initramfs image, then write the UBI image with `ubiformat`.
+See `docs/serial-install.md`.
 
 ## First login
 
@@ -158,23 +162,27 @@ the radios stay off. To turn Wi-Fi on, generate the board data from the official
 firmware **on your own machine** and copy it onto the router:
 
 ```sh
-# On a build host: extract the board data from the official firmware
-python3 scripts/build-bdf.py --out /tmp/bdf      # writes board-2.bin files
-# Copy them to the router (adjust radio paths as printed by the script):
-scp /tmp/bdf/IPQ5332/hw1.0/board-2.bin  root@192.168.1.1:/lib/firmware/ath12k/IPQ5332/hw1.0/board-2.bin
-scp /tmp/bdf/QCN9274/hw2.0/board-2.bin  root@192.168.1.1:/lib/firmware/ath12k/QCN9274/hw2.0/board-2.bin
-# then: reload the driver or reboot, and configure /etc/config/wireless
+# On your own machine: extract the board data from the official firmware
+python3 scripts/build-bdf.py --out /tmp/bdf
+# -O: the router has no SFTP server
+scp -O /tmp/bdf/board-iodata_wn-7t94xr.ipq5332 root@192.168.1.1:/lib/firmware/ath12k/IPQ5332/hw1.0/board-2.bin
+scp -O /tmp/bdf/board-iodata_wn-7t94xr.qcn9274 root@192.168.1.1:/lib/firmware/ath12k/QCN9274/hw2.0/board-2.bin
+# then reboot and configure /etc/config/wireless
 ```
+
+This copy-in route has not been tested on hardware.
 
 The simpler route is to **build your own image** (next section) — it bakes the
 board data in during the build, so Wi-Fi works immediately.
 
 ## Building
 
-The prebuilt `installer/` image corresponds exactly to this source: base tree
+The prebuilt `installer/` image corresponds to this source: base tree
 **perceival/openwrt-flint3 at commit `cd14979`** (branch `flint3-be9300`, kernel
-6.18.55), plus `patches/0001-qualcommbe-add-iodata-wn-7t94xr.patch`, built as
-below. (This is the GPL "corresponding source" for the GPL components in the
+6.18.55), plus `patches/0001` and `patches/0002`, target `iodata_wn-7t94xr-nandB`,
+with the `ipq-wifi-iodata_wn-7t94xr` package removed. `patches/0003` (sysupgrade)
+is newer than the prebuilt image. (`patches/0002` was missing from the first
+publication; without it the method-A image cannot be rebuilt.) (This is the GPL "corresponding source" for the GPL components in the
 image; the base commit is pinned because `flint3-be9300` is a moving branch.)
 
 ```sh
@@ -188,7 +196,7 @@ git apply /path/to/this/repo/patches/*.patch
 python3 /path/to/this/repo/scripts/build-bdf.py --out package/firmware/ipq-wifi/src
 
 ./scripts/feeds update -a && ./scripts/feeds install -a
-make menuconfig    # target: Qualcomm Atheros 802.11be -> ipq53xx ; select iodata_wn-7t94xr(-nand)
+make menuconfig    # target: Qualcomm Atheros 802.11be -> ipq53xx ; select iodata_wn-7t94xr-nandB for method A
 make -j$(nproc)
 ```
 
@@ -196,7 +204,10 @@ Outputs land in `bin/targets/qualcommbe/ipq53xx/`:
 - `...-iodata_wn-7t94xr-nandB-squashfs-factory.ubi` — the UBI packed into the
   method-A installer (targets the **B** slot, which is inactive when the stock
   firmware is running from the A slot)
-- `...-iodata_wn-7t94xr-nand-squashfs-sysupgrade.bin` — OpenWrt-native sysupgrade
+- `...-iodata_wn-7t94xr-nand-squashfs-factory.ubi` — the same for the **A** slot
+  (method C). Do not mix them up: an image built for the other slot will not boot.
+- `...-squashfs-sysupgrade.bin` — for updating an OpenWrt that already includes
+  `patches/0003`; untested so far
 - `...-iodata_wn-7t94xr-initramfs-uImage.itb` — RAM-boot / serial install
 
 > `mdio-tools` / `kmod-mdio-netlink` are **not** in the default image; they were
@@ -205,10 +216,11 @@ Outputs land in `bin/targets/qualcommbe/ipq53xx/`:
 
 ## Recovery
 
-To return to stock (or recover a bad flash), use **Method B** (U-Boot WPS
-recovery) with I-O DATA's official firmware image, or re-flash stock from a
-running OpenWrt via `sysupgrade`. Keep a copy of the official firmware and its
-checksum before you begin. Details in `docs/recovery.md`.
+**There is no verified way back to stock without a serial adapter.** What has
+worked on our unit after a method-A install: RAM-boot an initramfs over serial +
+TFTP and restore a backup of both BOOTCONFIG partitions, which makes U-Boot boot
+the untouched stock slot again. Back these partitions up **before** installing.
+Details in `docs/recovery.md`.
 
 ## MAC addresses
 
@@ -237,9 +249,8 @@ To be explicit about what is and isn't in the prebuilt image:
 This is a Japan-market device. Its stock firmware ships under Japanese radio-type
 certification (技適). Custom firmware can change Wi-Fi channels/power, so once you
 **enable Wi-Fi** you are responsible for operating within 電波法 — the 6 GHz band
-in particular has conditions (e.g. indoor/low-power). The prebuilt image ships
-with **Wi-Fi off** (no board data), so it transmits nothing until you deliberately
-add board data and configure `wireless`; you can also just run it as a **wired
+in particular has conditions (e.g. indoor/low-power). All SSIDs are
+disabled by default, so Wi-Fi is not started until you configure `wireless`; you can also just run it as a **wired
 router** and leave the radios off. This is not legal advice.
 
 ## License
@@ -266,10 +277,13 @@ I-O DATA **WN-7T94XR**（Wi-Fi 7 / IPQ5332）向けの **非公式・実験的�
 - 有線 LAN 3 ポート（QCA8386 DSA）、WAN（AQR113C, 1Gbps リンク）: ✅
 - Wi-Fi 2.4/5/6GHz（Wi-Fi 7/EHT）、MLO 3 リンク: ✅（iPhone で確認）
 - Aquantia PHY FW は Linux がフラッシュ上の blob から再ロード（U-Boot 非依存）: ✅
-- **方式 A（純正 Web UI 経由・配線不要）は実機でエンドツーエンド検証済み**: ✅
+- **方式 A（純正 Web UI 経由・配線不要）**: board data 入りビルドで実機検証済み ✅。ただし**ここで配布している
+  プリビルトそのもの（board data を抜いたもの）は実機で未起動** ⚠️
+- **`sysupgrade`**: プリビルトは**非対応**。`patches/0003` で追加したが実機未検証 ⚠️
+- **U-Boot 救済モード（方式 B）**: 検証では**使えなかった**。復旧手段として当てにしないこと ❌
 - **配布イメージの Wi-Fi について**: Wi-Fi は完全動作するが、純正ファーム由来で**再配布しない** `board-2.bin` が必要。
-  このため `installer/` のプリビルトは board-2.bin を**含まず**（LAN/WAN/ルーター本体は箱出しで動作、Wi-Fi は各自が
-  board-2.bin を投入するまで無効）。**自前ビルド**なら board-2.bin がローカル生成され Wi-Fi 有効。手順は「ビルド」節。
+  このため `installer/` のプリビルトは board-2.bin を**含まず**（LAN/WAN は動作する見込み、Wi-Fi は各自が
+  board data を投入するまで動作しない見込み）。**自前ビルド**なら board-2.bin がローカル生成され Wi-Fi 有効。手順は「ビルド」節。
 - 既知の課題: ごくまれに起動時 LAN 受信が止まる（再起動で復帰）／10GbE 未検証／RTC なし／
   **方式 A の初回起動は自動 firstboot のため再起動が 1 回余分に入る**（数秒・自動）／
   **root パスワードは既定で空**（導入後すぐ `passwd` で設定すること）
@@ -279,16 +293,16 @@ I-O DATA **WN-7T94XR**（Wi-Fi 7 / IPQ5332）向けの **非公式・実験的�
 - **方式 A（純正 Web UI・配線不要／推奨・検証済み）**: 純正の更新画面に
   `installer/wn-7t94xr-openwrt-installer.img`（64 バイトの I-O DATA ヘッダ＋ubi 入り FIT＋末尾 MD5）を
   アップロード。純正はメーカー/製品名と MD5 だけを確認（**署名なし**）、**A/B の非アクティブ面**に書き
-  BOOTCONFIG を切替。失敗しても元の面が残る。
+  BOOTCONFIG を切替。純正は元の面に残るが、OpenWrt 側から自力で切り戻すことはできない（「復旧」参照）。
   **初回起動で自動 firstboot**: 純正 Web UI は rootfs しか書き換えず、データ領域（overlay）に純正の
   旧 `/etc/config/*` が残るため、そのままだと LAN が壊れる。`uci-defaults` の `90-reset-foreign-overlay`
   が初回に旧設定を検出 → `firstboot` → 1 回だけ自動再起動し、OpenWrt 本来の設定で立ち上がる
   （クリーン導入では何もしない）。
-- **方式 B（U-Boot 救済モード・配線不要）**: **WPS を押しながら電源 ON** → U-Boot が
-  **192.168.10.10** で HTTP を提供（PC 側 192.168.10.1/24）。script 入り FIT を上げると
-  U-Boot が書き込みスクリプトを実行。**文鎮化からの復旧**にも使える。
+- **方式 B（U-Boot 救済モード）— 検証では使えず**: WPS を押しながら電源 ON しても**救済モードに入らなかった**。
+  シリアルから手動で `httpd` を起動するとサーバーは立ち上がるが、接続・アップロードには成功していない。
+  **導入手段としても復旧手段としても未確認**。
 - **方式 C（シリアル＋TFTP・開発者向け）**: USB-UART（3.3V, 115200 8N1）で U-Boot を止め、
-  initramfs を `tftpboot` → OpenWrt 上で `sysupgrade`。
+  initramfs を `tftpboot` → OpenWrt 上で `ubiformat`。
 
 ### 初回ログイン
 
@@ -308,8 +322,9 @@ root でログインできてしまうため、**導入後すぐに `passwd` で
 
 ### 復旧
 
-純正へ戻すには方式 B（WPS 救済モード）で**公式ファーム**を流すか、OpenWrt 上から `sysupgrade`。
-開始前に公式ファームとチェックサムを控えておくこと。詳細は `docs/recovery.md`。
+**シリアル接続なしで純正へ戻せると確認できた方法はありません。** 実機で成功したのは、シリアル＋TFTP で
+initramfs を RAM 起動し、バックアップしておいた BOOTCONFIG 2 面を書き戻して純正面から起動させる方法です。
+**導入前に必ずバックアップ**してください。詳細は `docs/recovery.md`。
 
 ### ファームの出所
 
@@ -321,8 +336,7 @@ root でログインできてしまうため、**導入後すぐに `passwd` で
 
 本機は国内向けで、出荷時ファームは技適を取得済み。カスタムファームは Wi-Fi のチャンネル/出力を変え得るため、
 **Wi-Fi を有効にした時点から**電波法の責任は利用者にある（特に 6GHz は屋内限定等の条件あり）。
-プリビルトは **Wi-Fi 無効（board data なし）**で出荷され、各自が board data を入れて `wireless` を設定するまで
-一切送信しない。**有線ルーターとして無線を切ったまま使う**選択もできる。これは法的助言ではない。
+SSID は既定ですべて無効で、各自が `wireless` を設定するまで Wi-Fi は起動しない。**有線ルーターとして無線を切ったまま使う**選択もできる。これは法的助言ではない。
 
 ### ライセンス
 

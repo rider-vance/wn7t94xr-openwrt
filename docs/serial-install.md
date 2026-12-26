@@ -31,12 +31,14 @@ bootm   0x44000000
 OpenWrt comes up in RAM; NAND is untouched. Good for testing before you commit.
 
 ## Install to NAND from the running initramfs
-From the OpenWrt shell (booted above), run `sysupgrade` with the **factory**
-image, or flash the UBI directly. The OpenWrt-native sysupgrade:
+`sysupgrade` does **not** work here. This writes the **A** slot, replacing the stock
+system there, using the A-slot (`-nand`) image. Copy the factory UBI to `/tmp`, then:
 ```
-sysupgrade -n /tmp/openwrt-...-iodata_wn-7t94xr-nand-squashfs-sysupgrade.bin
+grep '"rootfs"' /proc/mtd        # must print exactly one line; note its number N
+ubiformat /dev/mtdN -y -f /tmp/openwrt-...-iodata_wn-7t94xr-nand-squashfs-factory.ubi
+reboot
 ```
-(Transfer the image over the network to `/tmp` first, e.g. with `scp`/`wget`.)
+This only boots if the A slot is the active one (the factory state).
 
 The device then boots OpenWrt from NAND via the stock `bootipq`. Settings persist
 in the `rootfs_data` overlay.

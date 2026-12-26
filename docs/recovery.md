@@ -1,8 +1,11 @@
 # Recovery / returning to stock
 
-The WN-7T94XR has a wireless recovery path in its bootloader, so a bad flash of
-the `rootfs` is recoverable **without opening the case**. Keep a copy of the
-official firmware and its checksum before you flash anything.
+> **Correction (2026-12-26):** earlier versions of this page said the device could
+> be recovered without opening the case, and that `sysupgrade` could restore the
+> stock firmware. **Neither is true as far as we have been able to verify.**
+
+Plan on needing a 3.3 V serial adapter. Back up your partitions and keep a copy of
+the official firmware before you flash anything.
 
 ## Get the official firmware (do this first)
 I-O DATA publishes the firmware image. Download it and record its SHA-256:
@@ -15,40 +18,33 @@ sha256sum wn-7t94xr_v2.5.1.img
 This same file is both the restore image and the source for the Wi-Fi board data
 (`scripts/build-bdf.py`).
 
-## Method 1 — U-Boot recovery web server (WPS) — the real unbrick
-Works even if the installed system does not boot.
+## What worked: serial + restoring BOOTCONFIG
+After a method-A install the stock system is still intact in the other slot; only
+BOOTCONFIG selects which slot boots. On our unit this brought stock back:
 
-1. Set your PC to **192.168.10.1/24** and connect it to a LAN port.
-2. **Hold the WPS button and power the unit on.** The bootloader prints
-   `Join recovery mode.` and starts an HTTP server at **192.168.10.10**.
-3. Open `http://192.168.10.10/` and upload the image:
-   - To **return to stock**: upload the official `wn-7t94xr_v*.img`.
-   - To (re)install OpenWrt: upload a method-B recovery FIT you build yourself
-     from `installer/recovery.its` + `installer/flash.txt` and your own OpenWrt
-     UBI. (No prebuilt OpenWrt recovery image is shipped — it would embed the
-     non-redistributable Wi-Fi board data.)
-4. The bootloader runs the image's embedded flash script and resets.
+1. **Before installing**, back up both BOOTCONFIG partitions (`0:BOOTCONFIG` and
+   `0:BOOTCONFIG1`) while stock is the active slot. They must come from your own unit.
+2. RAM-boot an initramfs over serial + TFTP (see [serial-install.md](serial-install.md)).
+   It must be one whose DTS leaves both BOOTCONFIG partitions writable. The targets
+   in this repo keep them **read-only on purpose**, so you have to build such an
+   image yourself by dropping `read-only;` from those two partitions.
+3. Write the two backups back with `mtd write`, compare checksums, reboot.
 
-The uploaded image is an I-O DATA FIT (64-byte header + FIT). The stock one
-reflashes the full system; the OpenWrt recovery image only rewrites the `rootfs`
-UBI, validating the board `machid` first.
+Writing the wrong data to BOOTCONFIG can stop the device from booting.
 
-## Method 2 — from a running OpenWrt
-If OpenWrt still boots, flash the official firmware with sysupgrade and force
-vendor format:
-```
-sysupgrade -F -n /tmp/wn-7t94xr_v2.5.1.img
-```
-(`-F` because it is a foreign/vendor image. The stock updater normally writes the
-inactive A/B slot and flips BOOTCONFIG.)
+## What did not work
+- **U-Boot recovery web server (WPS):** holding WPS while powering on did not enter
+  recovery mode on our unit. Starting it manually with `httpd` from the serial U-Boot
+  prompt worked, but we never got a connection or an upload through.
+- **`sysupgrade` with the official firmware from OpenWrt:** not supported. The
+  prebuilt image has no sysupgrade support for this board, and `patches/0003` only
+  accepts OpenWrt images.
 
 ## Notes & safety
 - The A/B layout means the OpenWrt stock-Web-UI installer (method A in the
-  README) writes the **inactive** slot, so the running system is a fallback until
-  BOOTCONFIG is switched.
+  README) writes the **inactive** slot; the stock slot is left untouched.
 - Do **not** interrupt power during a write.
 - Boot-critical partitions (SBL/MIBIB/TZ/U-Boot/BOOTCONFIG/ART) are not touched
   by the OpenWrt images in this repo; only `rootfs` is written.
-- Secure boot is off, and the vendor update path has no signature check — which
-  is why these recovery options work, but also why you must be careful what you
-  upload.
+- Secure boot is off and the vendor update path has no signature check, so be
+  careful what you upload.
