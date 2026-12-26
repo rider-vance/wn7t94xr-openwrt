@@ -1,0 +1,83 @@
+From: rider-vance <rider-vance@users.noreply.github.com>
+Subject: [PATCH] qualcommbe: wn-7t94xr: add the B-slot (method A) target
+
+The method-A installer is written to the B slot by the stock updater, so its
+DTS must label that slot "rootfs". The prebuilt installer is this target.
+---
+diff --git a/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr-nandB.dts b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr-nandB.dts
+new file mode 100644
+index 0000000..3de0903
+--- /dev/null
++++ b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr-nandB.dts
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * I-O DATA WN-7T94XR — 方式A（純正 Web UI / sysupgrade）用。
++ * 純正は通常 A 面から起動するため、純正 sysupgrade は非アクティブな B 面
++ * （vendor_rootfs_1, 0x4a60000）に書き込み、bootconfig を B 面へ切り替える。
++ * よって OpenWrt の rootfs は B 面に載る。bootipq が付ける ubi.mtd=rootfs が
++ * B 面を指すよう、vendor_rootfs_1 を "rootfs" に改名し書き込み可能にする。
++ * A 面（vendor_rootfs=純正）とブート系・BOOTCONFIG は read-only のまま。
++ */
++#include "ipq5332-wn-7t94xr.dts"
++
++/ {
++	chosen {
++		bootargs-append = " root=/dev/ubiblock0_1";
++	};
++};
++
++&vendor_rootfs_1 {
++	label = "rootfs";
++	/delete-property/ read-only;
++};
+diff --git a/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts
+index d6272d6..f2da12a 100644
+--- a/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts
++++ b/target/linux/qualcommbe/dts/ipq5332-wn-7t94xr.dts
+@@ -345,8 +345,8 @@
+ 			partition@0 { label = "0:SBL1"; reg = <0x0000000 0x180000>; read-only; };
+ 			partition@180000 { label = "0:SBL1_1"; reg = <0x0180000 0x180000>; read-only; };
+ 			partition@300000 { label = "0:MIBIB"; reg = <0x0300000 0x100000>; read-only; };
+-			partition@400000 { label = "0:BOOTCONFIG"; reg = <0x0400000 0x80000>; read-only; };
+-			partition@480000 { label = "0:BOOTCONFIG1"; reg = <0x0480000 0x80000>; read-only; };
++			bootconfig: partition@400000 { label = "0:BOOTCONFIG"; reg = <0x0400000 0x80000>; read-only; };
++			bootconfig1: partition@480000 { label = "0:BOOTCONFIG1"; reg = <0x0480000 0x80000>; read-only; };
+ 			partition@500000 { label = "0:QSEE"; reg = <0x0500000 0x380000>; read-only; };
+ 			partition@880000 { label = "0:QSEE_1"; reg = <0x0880000 0x380000>; read-only; };
+ 			partition@c00000 { label = "0:DEVCFG"; reg = <0x0c00000 0x80000>; read-only; };
+@@ -406,7 +406,7 @@
+ 
+ 			partition@1600000 { label = "0:LICENSE"; reg = <0x1600000 0x40000>; read-only; };
+ 			vendor_rootfs: partition@1640000 { label = "vendor_rootfs"; reg = <0x1640000 0x3420000>; read-only; };
+-			partition@4a60000 { label = "vendor_rootfs_1"; reg = <0x4a60000 0x33c0000>; read-only; };
++			vendor_rootfs_1: partition@4a60000 { label = "vendor_rootfs_1"; reg = <0x4a60000 0x33c0000>; read-only; };
+ 			partition@7e20000 { label = "fact_config"; reg = <0x7e20000 0x40000>; read-only; };
+ 			partition@7e60000 { label = "idmkey"; reg = <0x7e60000 0x20000>; read-only; };
+ 		};
+diff --git a/target/linux/qualcommbe/image/ipq53xx.mk b/target/linux/qualcommbe/image/ipq53xx.mk
+index 395ac6c..c6e0a5e 100644
+--- a/target/linux/qualcommbe/image/ipq53xx.mk
++++ b/target/linux/qualcommbe/image/ipq53xx.mk
+@@ -146,3 +146,21 @@ define Device/iodata_wn-7t94xr-nand
+ 		ath12k-firmware-qcn9274 ipq-wifi-iodata_wn-7t94xr kmod-qrtr-smd
+ endef
+ TARGET_DEVICES += iodata_wn-7t94xr-nand
++
++define Device/iodata_wn-7t94xr-nandB
++	$(call Device/FitImage)
++	$(call Device/UbiFit)
++	DEVICE_VENDOR := I-O DATA
++	DEVICE_MODEL := WN-7T94XR
++	DEVICE_VARIANT := NAND-B (method A / web UI)
++	DEVICE_DTS := ipq5332-wn-7t94xr-nandB
++	DEVICE_DTS_CONFIG := config@mi01.6
++	SOC := ipq5332
++	SUPPORTED_DEVICES += iodata,wn-7t94xr
++	BLOCKSIZE := 128k
++	PAGESIZE := 2048
++	IMAGE_SIZE := 52352k
++	DEVICE_PACKAGES := ethtool -uboot-envtools kmod-ath12k ath12k-firmware-ipq5332 \
++		ath12k-firmware-qcn9274 ipq-wifi-iodata_wn-7t94xr kmod-qrtr-smd
++endef
++TARGET_DEVICES += iodata_wn-7t94xr-nandB

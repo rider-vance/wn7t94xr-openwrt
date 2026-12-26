@@ -1,3 +1,3 @@
 /dts-v1/;
 / { description = "OpenWrt WN-7T94XR installer (ubi only)"; #address-cells = <1>;
-  images { ubi { description = "openwrt-ipq53xx ubi rootfs"; data = /incbin/("openwrt-qualcommbe-ipq53xx-iodata_wn-7t94xr-nand-squashfs-factory.ubi"); type = "firmware"; arch = "arm"; compression = "none"; hash-1 { algo = "crc32"; }; }; }; };
+  images { ubi { description = "openwrt-ipq53xx ubi rootfs"; data = /incbin/("openwrt-qualcommbe-ipq53xx-iodata_wn-7t94xr-nandB-squashfs-factory.ubi"); type = "firmware"; arch = "arm"; compression = "none"; hash-1 { algo = "crc32"; }; }; }; };
