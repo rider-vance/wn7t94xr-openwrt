@@ -1,0 +1,68 @@
+From: rider-vance <rider-vance@users.noreply.github.com>
+Subject: [PATCH] qualcommbe: wn-7t94xr: add sysupgrade support
+
+Only accepts a sysupgrade tar built for the slot currently in use.
+Not yet tested on hardware. Not part of the current prebuilt installer.
+---
+diff --git a/target/linux/qualcommbe/ipq53xx/base-files/lib/upgrade/platform.sh b/target/linux/qualcommbe/ipq53xx/base-files/lib/upgrade/platform.sh
+index e3c332e..5f49c65 100644
+--- a/target/linux/qualcommbe/ipq53xx/base-files/lib/upgrade/platform.sh
++++ b/target/linux/qualcommbe/ipq53xx/base-files/lib/upgrade/platform.sh
+@@ -27,6 +27,34 @@ gl_be6500_remove_oem_rootfs() {
+ 	}
+ }
+ 
++# WN-7T94XR has two vendor rootfs slots. Each NAND image has a DTS that labels
++# its own slot "rootfs" and the other one "vendor_rootfs"/"vendor_rootfs_1", so
++# an image built for the other slot would not boot. Only accept a sysupgrade tar
++# made for the slot we are running from (none when RAM-booted).
++wn_7t94xr_check_image() {
++	local variant board_dir
++
++	[ -n "$(find_mtd_index rootfs)" ] || {
++		echo "No writable rootfs slot (RAM-booted image?), refusing"
++		return 1
++	}
++
++	if [ -n "$(find_mtd_index vendor_rootfs)" ]; then
++		variant="iodata_wn-7t94xr-nandB"
++	elif [ -n "$(find_mtd_index vendor_rootfs_1)" ]; then
++		variant="iodata_wn-7t94xr-nand"
++	else
++		echo "Unable to determine the active rootfs slot"
++		return 1
++	fi
++
++	board_dir="$(tar tf "$1" 2>/dev/null | grep -m 1 '^sysupgrade-.*/$')"
++	[ "$board_dir" = "sysupgrade-$variant/" ] || {
++		echo "Image is not a sysupgrade tar for $variant"
++		return 1
++	}
++}
++
+ platform_do_upgrade() {
+ 	case "$(board_name)" in
+ 	gl.inet,gl-be6500)
+@@ -43,6 +71,12 @@ platform_do_upgrade() {
+ 		CI_KERNPART="kernel0"
+ 		fit_do_upgrade "$1"
+ 		;;
++	iodata,wn-7t94xr)
++		# checked again here because sysupgrade -F skips a failed image check
++		wn_7t94xr_check_image "$1" || return 1
++		CI_UBIPART="rootfs"
++		nand_do_upgrade "$1"
++		;;
+ 	*)
+ 		echo "Sysupgrade is not supported on your board yet."
+ 		return 1
+@@ -63,6 +97,9 @@ platform_check_image() {
+ 	ubnt,u7-pro-xgs)
+ 		fit_check_image "$1"
+ 		;;
++	iodata,wn-7t94xr)
++		wn_7t94xr_check_image "$1"
++		;;
+ 	*)
+ 		echo "Sysupgrade is not supported on your board yet."
+ 		return 1
